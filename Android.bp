@@ -1,0 +1,42 @@
+cc_library_shared {
+    name: "libandroid_prop_compat",
+    srcs: ["libstealth_prop.c"],
+    shared_libs: ["liblog", "libdl"],
+    cflags: ["-O2", "-Wall", "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-sign-compare"],
+    compile_multilib: "both",
+}
+
+sh_binary {
+    name: "sys_cfg_ctl",
+    src: "sys_cfg_ctl",
+}
+
+sh_binary {
+    name: "sys_cfg_sync",
+    src: "sys_cfg_sync",
+    init_rc: ["init.sys_cfg.rc"],
+}
+
+prebuilt_etc {
+    name: "privapp-permissions-stealth.xml",
+    src: "privapp-permissions-stealth.xml",
+    sub_dir: "permissions",
+}
+
+prebuilt_etc {
+    name: "stealth_devices.db",
+    src: "stealth_devices.db",
+}
+
+cc_prebuilt_binary {
+    name: "sys_fs_ctl",
+    arch: {
+        arm64: {
+            srcs: ["sys_fs_ctl"],
+        },
+    },
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
