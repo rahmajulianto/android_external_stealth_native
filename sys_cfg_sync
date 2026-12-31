@@ -9,9 +9,9 @@ export TMPDIR="/data/misc/stealth_profiles/.tmp"
 
 refresh_priority_uid_filter() {
     [ -x "$SUSFS" ] || return 0
-    EXTRA_HID="$(settings get secure rom_stealth_hidden_packages 2>/dev/null | tr -d "\r\n")"
+    EXTRA_HID="$(settings get secure rom_stealth_hidden_packages 2>/dev/null | tr -d '\015\012')"
     [ "$EXTRA_HID" = "null" ] && EXTRA_HID=""
-    PRIO_CAND="com.android.stealthprofiles,com.nusantara.stealthlocation,com.resukisu.resukisu,com.resukisu.resukisu.dev,org.bakasu.bakasu,com.rrr333nnn333.breksu,me.weishu.kernelsu,com.rifsxd.ksunext,com.sukisu.ultra,com.sukisu.nova,com.topjohnwu.magisk,io.github.vvb2060.magisk,me.bmax.apatch,org.lsposed.manager,io.github.lsposed.manager,org.lsposed.lspatch,de.robv.android.xposed.installer,com.tsng.hidemyapplist,org.frknkrc44.hma_oss,bin.mt.plus,com.termux,com.termux.api,moe.shizuku.privileged.api${EXTRA_HID:+,$EXTRA_HID}"
+    PRIO_CAND="com.android.stealthprofiles,com.nusantara.stealthlocation,com.resukisu.resukisu,com.resukisu.resukisu.dev,org.bakasu.bakasu,me.yuki.fina,me.yuki.fina.pr,com.rrr333nnn333.breksu,me.weishu.kernelsu,com.rifsxd.ksunext,com.sukisu.ultra,com.sukisu.nova,com.topjohnwu.magisk,io.github.vvb2060.magisk,me.bmax.apatch,org.lsposed.manager,io.github.lsposed.manager,org.lsposed.lspatch,de.robv.android.xposed.installer,com.tsng.hidemyapplist,org.frknkrc44.hma_oss,bin.mt.plus,com.termux,com.termux.api,moe.shizuku.privileged.api${EXTRA_HID:+,$EXTRA_HID}"
     PKGS="$(pm list packages -U 2>/dev/null | awk -F'[: ]+' -v cand=",$PRIO_CAND," '$4 >= 10000 && index(cand, "," $2 ",") > 0 {pkg = pkg (pkg ? "," : "") $2} END {print pkg}')"
     if [ -n "$PKGS" ]; then
         "$SUSFS" set_priority_uid_filter "$PKGS" >/dev/null 2>&1
@@ -20,10 +20,167 @@ refresh_priority_uid_filter() {
     fi
 }
 
+LAST_EXT_SUSFS="0"
+LAST_MOD_SIG=""
+LAST_GUARD_EN=""
+
+modules_state_sig() {
+    local sig="" d bn dis
+    [ -d /data/adb/modules ] || { echo "none"; return 0; }
+    for d in /data/adb/modules/*; do
+        [ -d "$d" ] || continue
+        bn="${d##*/}"
+        dis=0
+        [ -e "$d/disable" ] && dis=1
+        [ -e "$d/remove" ] && dis=2
+        sig="${sig}${bn}:${dis};"
+    done
+    [ -n "$sig" ] && echo "$sig" || echo "empty"
+}
+
+harmonize_finasu_modules() {
+    local GUARD_EN EXT_SUSFS EXT_PIF EXT_KB ZYGISK_COUNT COMPAT_COUNT FINASU_ZYGISK
+    local YIELD_LIST ZYGISK_LIST COMPAT_LIST ZYGISK_CONFLICT GUARD_SUMMARY
+    local d prop MOD_ID MOD_NAME CHECK MATCHED
+
+    GUARD_EN="$(settings get global rom_stealth_module_guard 2>/dev/null | tr -d '\015\012')"
+    [ "$GUARD_EN" = "0" ] || GUARD_EN="1"
+    LAST_GUARD_EN="$GUARD_EN"
+
+    EXT_SUSFS="0"
+    EXT_PIF="0"
+    EXT_KB="0"
+    ZYGISK_COUNT=0
+    COMPAT_COUNT=0
+    FINASU_ZYGISK=0
+    YIELD_LIST=""
+    ZYGISK_LIST=""
+    COMPAT_LIST=""
+    ZYGISK_CONFLICT=""
+
+    if [ -d /data/adb/modules/finasu-sui ] && [ ! -e /data/adb/modules/finasu-sui/disable ] && [ ! -e /data/adb/modules/finasu-sui/remove ]; then
+        FINASU_ZYGISK=1
+    elif [ -e /data/adb/ksu/.folkzygisk ] || [ -e /data/adb/ksu/zygisk ]; then
+        FINASU_ZYGISK=1
+    fi
+
+    if [ -d /data/adb/modules ]; then
+        for d in /data/adb/modules/*; do
+            [ -d "$d" ] || continue
+            [ -e "$d/disable" ] && continue
+            [ -e "$d/remove" ] && continue
+            prop="$d/module.prop"
+            MOD_ID="${d##*/}"
+            MOD_NAME=""
+            if [ -r "$prop" ]; then
+                while IFS="=" read -r k v; do
+                    case "$k" in
+                        id) [ -n "$v" ] && MOD_ID="$v" ;;
+                        name) MOD_NAME="$v" ;;
+                    esac
+                done < "$prop"
+            fi
+            MOD_ID="$(printf "%s" "$MOD_ID" | tr -d '\015\012')"
+            CHECK="$(printf "%s|%s" "$MOD_ID" "$MOD_NAME" | tr "A-Z" "a-z")"
+            MATCHED=0
+
+            case "$CHECK" in
+                *brene*|*susfs*|*breksu*)
+                    EXT_SUSFS="1"
+                    YIELD_LIST="${YIELD_LIST:+${YIELD_LIST}, }SUSFS(${MOD_ID})"
+                    MATCHED=1
+                    ;;
+            esac
+            case "$CHECK" in
+                *playintegrity*|*pif*|*playcurl*|*autopif*|*chiteroman*)
+                    EXT_PIF="1"
+                    YIELD_LIST="${YIELD_LIST:+${YIELD_LIST}, }PIF(${MOD_ID})"
+                    MATCHED=1
+                    ;;
+            esac
+            case "$CHECK" in
+                *tricky_store*|*trickystore*|*keybox*|*yurikey*|*integrity_box*|*integritybox*)
+                    EXT_KB="1"
+                    YIELD_LIST="${YIELD_LIST:+${YIELD_LIST}, }Keybox(${MOD_ID})"
+                    MATCHED=1
+                    ;;
+            esac
+            case "$CHECK" in
+                *treat_wheel*|*treat-wheel*|*rezygisk*|*zygisknext*|*zygisksu*|*neozygisk*|*shamiko*|*zygisk_assistant*)
+                    ZYGISK_COUNT=$((ZYGISK_COUNT + 1))
+                    ZYGISK_LIST="${ZYGISK_LIST:+${ZYGISK_LIST},}${MOD_ID}"
+                    MATCHED=1
+                    ;;
+            esac
+            if [ "$MATCHED" = "0" ]; then
+                COMPAT_COUNT=$((COMPAT_COUNT + 1))
+                COMPAT_LIST="${COMPAT_LIST:+${COMPAT_LIST}, }${MOD_ID}"
+            fi
+        done
+    fi
+
+    if [ "$ZYGISK_COUNT" -ge 2 ]; then
+        ZYGISK_CONFLICT="$ZYGISK_LIST"
+    elif [ "$ZYGISK_COUNT" -eq 1 ] && [ "$FINASU_ZYGISK" = "1" ]; then
+        ZYGISK_CONFLICT="finasu_folkzygisk+${ZYGISK_LIST}"
+    elif [ "$ZYGISK_COUNT" -eq 1 ]; then
+        COMPAT_COUNT=$((COMPAT_COUNT + 1))
+        COMPAT_LIST="${COMPAT_LIST:+${COMPAT_LIST}, }${ZYGISK_LIST}"
+    fi
+
+    if [ "$GUARD_EN" = "0" ]; then
+        GUARD_SUMMARY="Guard OFF · Built-in ROM Stealth layers forced"
+    elif [ -n "$ZYGISK_CONFLICT" ]; then
+        GUARD_SUMMARY="Conflict: Dual-Zygisk (${ZYGISK_CONFLICT}) · Disable duplicate in FinaSU"
+    elif [ -n "$YIELD_LIST" ]; then
+        GUARD_SUMMARY="Auto-yielded ${YIELD_LIST} · 0 conflicts"
+    elif [ "$COMPAT_COUNT" -gt 0 ]; then
+        GUARD_SUMMARY="Standalone ROM Stealth · 0 conflicts (${COMPAT_COUNT} compatible: ${COMPAT_LIST})"
+    else
+        GUARD_SUMMARY="Standalone ROM Stealth · 0 external modules · 0 conflicts"
+    fi
+
+    LAST_EXT_SUSFS="$EXT_SUSFS"
+    LAST_MOD_SIG="$(modules_state_sig)"
+
+    settings put global rom_stealth_ext_susfs_active "$EXT_SUSFS" >/dev/null 2>&1
+    settings put global rom_stealth_ext_pif_active "$EXT_PIF" >/dev/null 2>&1
+    settings put global rom_stealth_ext_keybox_active "$EXT_KB" >/dev/null 2>&1
+    if [ -n "$ZYGISK_CONFLICT" ]; then
+        settings put global rom_stealth_ext_zygisk_conflict "$ZYGISK_CONFLICT" >/dev/null 2>&1
+    else
+        settings delete global rom_stealth_ext_zygisk_conflict >/dev/null 2>&1
+    fi
+    settings put global rom_stealth_module_guard_summary "$GUARD_SUMMARY" >/dev/null 2>&1
+
+    {
+        echo "guard_enabled=$GUARD_EN"
+        echo "ext_susfs=$EXT_SUSFS"
+        echo "ext_pif=$EXT_PIF"
+        echo "ext_keybox=$EXT_KB"
+        echo "finasu_zygisk=$FINASU_ZYGISK"
+        echo "zygisk_conflict=$ZYGISK_CONFLICT"
+        echo "yielded=$YIELD_LIST"
+        echo "compatible=$COMPAT_LIST"
+        echo "summary=$GUARD_SUMMARY"
+    } > /data/misc/stealth_profiles/.tmp/module_guard.status 2>/dev/null
+}
+
 apply_brene_susfs() {
     [ -x "$SUSFS" ] || return 0
-    EN="$(settings get global rom_stealth_brene_enabled 2>/dev/null | tr -d "\r\n")"
+    EN="$(settings get global rom_stealth_brene_enabled 2>/dev/null | tr -d '\015\012')"
     [ "$EN" = "0" ] && return 0
+    if [ "$LAST_GUARD_EN" != "0" ] && [ "$LAST_EXT_SUSFS" = "1" ]; then
+        {
+            echo "ver=$("$SUSFS" show version 2>&1)"
+            echo "variant=$("$SUSFS" show variant 2>&1)"
+            echo "owner_path=external_susfs_yielded"
+            echo "owner_mount=external_susfs_yielded"
+            echo "owner_adb=rom_stealth_auto_adb"
+            echo "owner_zygisk=finasu_folkzygisk"
+        } > /data/misc/stealth_profiles/.tmp/fs_guard.status 2>/dev/null
+        return 0
+    fi
 
     "$SUSFS" enable_log 0 >/dev/null 2>&1
     "$SUSFS" enable_avc_log_spoofing 1 >/dev/null 2>&1
@@ -46,6 +203,11 @@ apply_brene_susfs() {
         /data/recovery \
         /storage/emulated/0/Fox \
         /storage/emulated/0/TWRP \
+        /storage/emulated/0/OrangeFox \
+        /storage/emulated/0/XBackup \
+        /storage/emulated/0/data/com.termux \
+        /storage/emulated/0/v398_test_apks \
+        /storage/emulated/0/v398_backup_cfg \
         /vendor/bin/install-recovery.sh \
         /system/bin/install-recovery.sh \
         /system/addon.d \
@@ -81,6 +243,11 @@ apply_brene_susfs() {
     done
     "$SUSFS" add_sus_kstat_statically /data/local/tmp 100 default default 4096 default default default default default default 8 4096 >/dev/null 2>&1
 
+    # Hide flashed ROM/GApps/Magisk/TWRP artifacts in /sdcard/Download (Grab/Shopee scanner hardening)
+    for dlf in /storage/emulated/0/Download/*Nusantara*                /storage/emulated/0/Download/*GApps*                /storage/emulated/0/Download/*partial_twrp*                /storage/emulated/0/Download/*magisk*                /storage/emulated/0/Download/*twrp*                /storage/emulated/0/Download/*TWRP* /storage/emulated/0/Download/*FinaSU* /storage/emulated/0/Download/*finasu*; do
+        [ -e "$dlf" ] && "$SUSFS" add_sus_path_loop "$dlf" >/dev/null 2>&1
+    done
+
     # Hide suspicious PTYs (BRENE)
     for n in 0 1 2 3 4 5; do
         [ -e "/dev/pts/$n" ] && "$SUSFS" add_sus_path_loop "/dev/pts/$n" >/dev/null 2>&1
@@ -94,7 +261,7 @@ apply_brene_susfs() {
            /storage/emulated/0/Android/data/..5.u.S \
            /storage/emulated/0/Android/media/..5.u.S \
            /storage/emulated/0/Android/obb/..5.u.S 2>/dev/null
-    for mgr in com.rrr333nnn333.breksu me.weishu.kernelsu com.rifsxd.ksunext com.resukisu.resukisu com.resukisu.resukisu.dev com.sukisu.ultra com.sukisu.nova org.bakasu.bakasu; do
+    for mgr in com.rrr333nnn333.breksu me.weishu.kernelsu com.rifsxd.ksunext com.resukisu.resukisu com.resukisu.resukisu.dev com.sukisu.ultra com.sukisu.nova org.bakasu.bakasu me.yuki.fina me.yuki.fina.pr; do
         rm -rf "/storage/emulated/0/Android/data/$mgr" \
                "/storage/emulated/0/Android/media/$mgr" \
                "/storage/emulated/0/Android/obb/$mgr" 2>/dev/null
@@ -113,14 +280,21 @@ apply_brene_susfs() {
         echo "variant=$("$SUSFS" show variant 2>&1)"
         echo "features=$("$SUSFS" show enabled_features 2>&1 | wc -l)"
         echo "allow_pkgs=$ALLOW_PKGS"
+        echo "owner_avc=susfs_inline"
+        echo "owner_mount=susfs_v240+rom_stealth"
+        echo "owner_path=susfs_global+rom_stealth_per_uid"
+        echo "owner_selinux_hide=finasu+rom_stealth"
+        echo "owner_adb=rom_stealth_auto_adb"
+        echo "owner_zygisk=finasu_folkzygisk"
     } > /data/misc/stealth_profiles/.tmp/fs_guard.status 2>/dev/null
 }
 
 "$CTL" sync-all >/dev/null 2>&1
+harmonize_finasu_modules
 apply_brene_susfs
-AUTO_PROF_BOOT="$(settings get secure rom_stealth_auto_profile 2>/dev/null | tr -d "\r\n")"
+AUTO_PROF_BOOT="$(settings get secure rom_stealth_auto_profile 2>/dev/null | tr -d '\015\012')"
 if [ "$AUTO_PROF_BOOT" = "1" ]; then
-    AUTO_MODE_BOOT="$(settings get secure rom_stealth_auto_profile_mode 2>/dev/null | tr -d "\r\n")"
+    AUTO_MODE_BOOT="$(settings get secure rom_stealth_auto_profile_mode 2>/dev/null | tr -d '\015\012')"
     [ "$AUTO_MODE_BOOT" = "random" ] || AUTO_MODE_BOOT="stock"
     "$CTL" auto-enroll-all "$AUTO_MODE_BOOT" >/dev/null 2>&1
 fi
@@ -131,7 +305,7 @@ process_queue() {
     RES="$QDIR/.res"
 
     [ -s "$REQ" ] || return 0
-    RAW="$(head -n 1 "$REQ" 2>/dev/null | tr -d "\r\n")"
+    RAW="$(head -n 1 "$REQ" 2>/dev/null | tr -d '\015\012')"
     rm -f "$REQ" 2>/dev/null
     [ -n "$RAW" ] || return 0
 
@@ -166,7 +340,7 @@ process_queue() {
 }
 
 # Ensure default Gboard IME on clean/dirty boot if unset or pointing to removed AOSP LatinIME
-CUR_IME="$(settings get secure default_input_method 2>/dev/null | tr -d "\r\n")"
+CUR_IME="$(settings get secure default_input_method 2>/dev/null | tr -d '\015\012')"
 GBOARD_IME="com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
 if [ -z "$CUR_IME" ] || [ "$CUR_IME" = "null" ] || [ "$CUR_IME" = "com.android.inputmethod.latin/.LatinIME" ]; then
     if pm path com.google.android.inputmethod.latin >/dev/null 2>&1; then
@@ -176,17 +350,49 @@ if [ -z "$CUR_IME" ] || [ "$CUR_IME" = "null" ] || [ "$CUR_IME" = "com.android.i
 fi
 
 # Sync persisted ROM Stealth performance mode (balance | garap)
-PERF_MODE="$(settings get global rom_stealth_perf_mode 2>/dev/null | tr -d "\r\n")"
+PERF_MODE="$(settings get global rom_stealth_perf_mode 2>/dev/null | tr -d '\015\012')"
 if [ "$PERF_MODE" != "garap" ]; then
     PERF_MODE="balance"
 fi
-CUR_PERF_PROP="$(getprop persist.sys.rom_stealth.perf_mode 2>/dev/null | tr -d "\r\n")"
+CUR_PERF_PROP="$(getprop persist.sys.rom_stealth.perf_mode 2>/dev/null | tr -d '\015\012')"
 if [ "$CUR_PERF_PROP" != "$PERF_MODE" ]; then
     setprop persist.sys.rom_stealth.perf_mode "$PERF_MODE" 2>/dev/null || true
 fi
 
-LAST_PKG_CNT="$(pm list packages -3 2>/dev/null | wc -l)"
+
+# Sync persisted global uptime offset to /proc/stealth_uid_map (off | random | custom)
+sync_global_uptime_boot() {
+    local UMODE UOFF RNUM
+    UMODE="$(settings get global rom_stealth_uptime_mode 2>/dev/null | tr -d '\015\012')"
+    case "$UMODE" in
+        random)
+            RNUM="$(od -An -N3 -tu4 /dev/urandom 2>/dev/null | tr -dc '0-9')"
+            [ -n "$RNUM" ] || RNUM="172800"
+            UOFF=$(( (RNUM % 518400) + 86400 ))
+            settings put global rom_stealth_uptime_offset_sec "$UOFF" >/dev/null 2>&1
+            ;;
+        custom)
+            UOFF="$(settings get global rom_stealth_uptime_offset_sec 2>/dev/null | tr -d '\015\012')"
+            case "$UOFF" in
+                ''|null|*[!0-9]*) UOFF="0" ;;
+                *) [ "$UOFF" -ge 315360000 ] 2>/dev/null && UOFF="0" ;;
+            esac
+            ;;
+        *)
+            UOFF="0"
+            ;;
+    esac
+    setprop persist.sys.rom_stealth.uptime_off "$UOFF" 2>/dev/null || true
+    if [ -w /proc/stealth_uid_map ]; then
+        printf 'global_uptime:%s\n' "$UOFF" > /proc/stealth_uid_map 2>/dev/null
+    fi
+    LAST_UPTIME_PROP="$UOFF"
+}
+sync_global_uptime_boot
+
+LAST_PKG_MTIME="$(stat -c %Y /data/system/packages.xml 2>/dev/null || echo 0)"
 PKG_TICK=0
+UP_TICK=0
 BURST=0
 while true; do
     if [ -s "$APP_IPC/.req" ]; then
@@ -197,23 +403,51 @@ while true; do
         BURST=$((BURST - 1))
         sleep 0.15
     else
+        UP_TICK=$((UP_TICK + 1))
+        if [ "$UP_TICK" -ge 2 ]; then
+            UP_TICK=0
+            CUR_UP_PROP="$(getprop persist.sys.rom_stealth.uptime_off 2>/dev/null | tr -d '\015\012')"
+            if [ -n "$CUR_UP_PROP" ] && [ "$CUR_UP_PROP" != "$LAST_UPTIME_PROP" ]; then
+                case "$CUR_UP_PROP" in
+                    *[!0-9]*) ;;
+                    *)
+                        if [ "$CUR_UP_PROP" -lt 315360000 ] 2>/dev/null && [ -w /proc/stealth_uid_map ]; then
+                            printf 'global_uptime:%s\n' "$CUR_UP_PROP" > /proc/stealth_uid_map 2>/dev/null
+                            LAST_UPTIME_PROP="$CUR_UP_PROP"
+                        fi
+                        ;;
+                esac
+            fi
+        fi
         PKG_TICK=$((PKG_TICK + 1))
-        if [ "$PKG_TICK" -ge 15 ]; then
+        if [ "$PKG_TICK" -ge 5 ]; then
             PKG_TICK=0
-            CUR_PKG_CNT="$(pm list packages -3 2>/dev/null | wc -l)"
-            if [ -n "$CUR_PKG_CNT" ] && [ "$CUR_PKG_CNT" != "$LAST_PKG_CNT" ]; then
-                LAST_PKG_CNT="$CUR_PKG_CNT"
-                if [ "$(settings get global rom_stealth_brene_enabled 2>/dev/null | tr -d "\r\n")" != "0" ]; then
+            CUR_MOD_SIG="$(modules_state_sig)"
+            CUR_GUARD_EN="$(settings get global rom_stealth_module_guard 2>/dev/null | tr -d '\015\012')"
+            [ "$CUR_GUARD_EN" = "0" ] || CUR_GUARD_EN="1"
+            if [ "$CUR_MOD_SIG" != "$LAST_MOD_SIG" ] || [ "$CUR_GUARD_EN" != "$LAST_GUARD_EN" ]; then
+                PREV_EXT_SUSFS="$LAST_EXT_SUSFS"
+                harmonize_finasu_modules
+                if [ "$PREV_EXT_SUSFS" = "1" ] && [ "$LAST_EXT_SUSFS" = "0" ]; then
+                    apply_brene_susfs
+                elif [ "$CUR_GUARD_EN" = "0" ] && [ "$LAST_EXT_SUSFS" = "1" ]; then
+                    apply_brene_susfs
+                fi
+            fi
+            CUR_PKG_MTIME="$(stat -c %Y /data/system/packages.xml 2>/dev/null || echo 0)"
+            if [ -n "$CUR_PKG_MTIME" ] && [ "$CUR_PKG_MTIME" != "$LAST_PKG_MTIME" ]; then
+                LAST_PKG_MTIME="$CUR_PKG_MTIME"
+                if [ "$(settings get global rom_stealth_brene_enabled 2>/dev/null | tr -d '\015\012')" != "0" ] && { [ "$LAST_GUARD_EN" = "0" ] || [ "$LAST_EXT_SUSFS" != "1" ]; }; then
                     refresh_priority_uid_filter
                 fi
-                AUTO_PROF_NOW="$(settings get secure rom_stealth_auto_profile 2>/dev/null | tr -d "\r\n")"
+                AUTO_PROF_NOW="$(settings get secure rom_stealth_auto_profile 2>/dev/null | tr -d '\015\012')"
                 if [ "$AUTO_PROF_NOW" = "1" ]; then
-                    AUTO_MODE_NOW="$(settings get secure rom_stealth_auto_profile_mode 2>/dev/null | tr -d "\r\n")"
+                    AUTO_MODE_NOW="$(settings get secure rom_stealth_auto_profile_mode 2>/dev/null | tr -d '\015\012')"
                     [ "$AUTO_MODE_NOW" = "random" ] || AUTO_MODE_NOW="stock"
                     "$CTL" auto-enroll-all "$AUTO_MODE_NOW" >/dev/null 2>&1
                 fi
             fi
         fi
-        sleep 1
+        sleep 2
     fi
 done
