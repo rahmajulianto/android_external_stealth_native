@@ -7,6 +7,24 @@ mkdir -p /data/misc/stealth_profiles/.tmp 2>/dev/null
 chmod 700 /data/misc/stealth_profiles /data/misc/stealth_profiles/.tmp 2>/dev/null
 export TMPDIR="/data/misc/stealth_profiles/.tmp"
 
+
+
+
+preinstall_finasu_once() {
+    local MARK="/data/misc/stealth_profiles/.finasu_preloaded"
+    local APK="/system/product/etc/preload/finasu_preload.apk"
+    [ -f "$MARK" ] && return 0
+    [ -f "$APK" ] || return 0
+    if pm path me.yuki.fina >/dev/null 2>&1; then
+        touch "$MARK"
+        return 0
+    fi
+    local SZ="$(wc -c < "$APK" 2>/dev/null | tr -d " ")"
+    if [ -n "$SZ" ] && pm install -r -S "$SZ" < "$APK" >/dev/null 2>&1; then
+        touch "$MARK"
+    fi
+}
+
 refresh_priority_uid_filter() {
     [ -x "$SUSFS" ] || return 0
     EXTRA_HID="$(settings get secure rom_stealth_hidden_packages 2>/dev/null | tr -d '\015\012')"
@@ -394,6 +412,8 @@ LAST_PKG_MTIME="$(stat -c %Y /data/system/packages.xml 2>/dev/null || echo 0)"
 PKG_TICK=0
 UP_TICK=0
 BURST=0
+preinstall_finasu_once
+
 while true; do
     if [ -s "$APP_IPC/.req" ]; then
         process_queue "$APP_IPC"
