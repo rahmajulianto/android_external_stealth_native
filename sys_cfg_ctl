@@ -17,7 +17,11 @@ KEYSTORE2_DB="/data/misc/keystore/persistent.sqlite"
 SSAID_XML="/data/system/users/0/settings_ssaid.xml"
 DEVICES_DB="/system/etc/stealth_devices.db"
 
-BACKUP_ROOT="/sdcard/StealthBackups"
+if [ -d "/data/media/0" ]; then
+    BACKUP_ROOT="/data/media/0/StealthBackups"
+else
+    BACKUP_ROOT="/sdcard/StealthBackups"
+fi
 HIDDEN_PATS=".snssdk* *snssdk_openudid* *clientudid* .bytedance* .com.ss.* .tt_* .DataStorage .UTSystemConfig .Uc2DataStorage .Uc2UTSystemConfig .com.taobao.dp .gs_file .gs_fs0 .cri .face .mixplorer .utdid* .umeng* .cuid* .turing* .push_deviceid .osdata ratelConfig.properties *ratel_container*"
 
 # Seamless one-time migration from legacy /data/adb/stealth_profiles without touching /data/adb once $STORE exists
@@ -1582,7 +1586,7 @@ cmd_backup_tar() {
     [ -f "$CONF" ] || { echo "ERR:Missing profile.conf for '$PROF'"; exit 1; }
 
     local UID_NUM="$(get_pkg_uid "$PKG")"
-    local BK_DIR="$BACKUP_ROOT/$PKG"
+    local BK_DIR="$BACKUP_ROOT/apps/$PKG"
     mkdir -p "$BK_DIR"
     local TS="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo 0)"
     local BASE_NAME="${PKG}-${TS}"
@@ -1737,7 +1741,7 @@ _emit_backup_line() {
 cmd_list_backups() {
     local PKG="$1"
     [ -z "$PKG" ] && { echo "ERR:Usage: list-backups <pkg>"; exit 1; }
-    for bdir in "$BACKUP_ROOT/$PKG" "/sdcard/KuySpoof/$PKG"; do
+    for bdir in "$BACKUP_ROOT/apps/$PKG" "$BACKUP_ROOT/$PKG" "/sdcard/KuySpoof/$PKG"; do
         [ -d "$bdir" ] || continue
         for tf in "$bdir"/*.tar.gz; do
             [ -f "$tf" ] || continue
@@ -2221,7 +2225,452 @@ cmd_sync_all() {
     echo "SYNC_ALL_OK"
 }
 
+
+# ==============================================================================
+# MultiApps Isolated Clone Engine (per-(userId, pkg) SSAID, Device Spoof, Notes, Cleanup, Backup/Restore)
+# ==============================================================================
+CLONE_STORE="$STORE/clones"
+
+ensure_backup_perms() {
+    local TARGET="$1"
+    chown -R media_rw:media_rw "$TARGET" 2>/dev/null || true
+    find "$TARGET" -type d -exec chmod 0775 {} + 2>/dev/null || true
+    find "$TARGET" -type f -exec chmod 0664 {} + 2>/dev/null || true
+}
+
+get_clone_uid() {
+    local PKG="$1" UID_USER="$2"
+    local D="/data/user/$UID_USER/$PKG"
+    if [ -d "$D" ]; then
+        stat -c %u "$D" 2>/dev/null && return 0
+    fi
+    local BASE_UID="$(dumpsys package "$PKG" 2>/dev/null | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -n 1)"
+    if [ -n "$BASE_UID" ]; then
+        echo $((UID_USER * 100000 + (BASE_UID % 100000)))
+    fi
+}
+
+update_user_ssaid_xml() {
+    local UID_USER="$1" PKG="$2" NEW_SSAID="$3"
+    local XML="/data/system/users/$UID_USER/settings_ssaid.xml"
+    [ -f "$XML" ] && [ -n "$NEW_SSAID" ] || return 0
+    if grep -q "package=\"$PKG\"" "$XML" 2>/dev/null; then
+        sed -i "/package=\"$PKG\"/ s/value=\"[^\"]*\"/value=\"$NEW_SSAID\"/g; /package=\"$PKG\"/ s/defaultValue=\"[^\"]*\"/defaultValue=\"$NEW_SSAID\"/g" "$XML" 2>/dev/null
+        chown 1000:1000 "$XML" 2>/dev/null
+        chmod 600 "$XML" 2>/dev/null
+    fi
+}
+
+clone_apply_runtime() {
+    local PKG="$1" UID_USER="$2" CONF="$3"
+    local FULL_UID="$(get_clone_uid "$PKG" "$UID_USER")"
+    [ -n "$FULL_UID" ] || return 0
+    cp -f "$CONF" "$PUB/uid_${FULL_UID}.conf"
+    chmod 600 "$PUB/uid_${FULL_UID}.conf" 2>/dev/null || true
+
+    local SOC_HEX="$(sed -n 's/^SOC_SERIAL=//p' "$CONF" | head -n 1)"
+    local BOOT_HEX="$(sed -n 's/^BOOT_ID=//p' "$CONF" | head -n 1)"
+    local UP_OFF="$(sed -n 's/^UPTIME_OFF=//p' "$CONF" | head -n 1)"
+    local RAM_VAL="$(sed -n 's/^RAM_MB=//p' "$CONF" | head -n 1)"
+    local STOR_VAL="$(sed -n 's/^STORAGE_GB=//p' "$CONF" | head -n 1)"
+    local HW_VAL="$(sed -n 's/^CPU_HW=//p' "$CONF" | head -n 1)"
+    local BRAND_VAL="$(sed -n 's/^BRAND=//p' "$CONF" | head -n 1 | tr 'A-Z' 'a-z')"
+    local SSAID_VAL="$(sed -n 's/^SSAID=//p' "$CONF" | head -n 1)"
+    update_user_ssaid_xml "$UID_USER" "$PKG" "$SSAID_VAL"
+
+    if [ -w "$KERNEL_MAP" ]; then
+        if [ -n "$SOC_HEX" ] && [ -n "$BOOT_HEX" ]; then
+            printf '%s:%s:%s:%s:%s:%s:%s:%s\n' "$FULL_UID" "$SOC_HEX" "$BOOT_HEX" "${UP_OFF:-0}" "${RAM_VAL:-0}" "${STOR_VAL:-0}" "${HW_VAL:-}" "${BRAND_VAL:-}" > "$KERNEL_MAP" 2>/dev/null || true
+        fi
+        printf 'conf:%s:%s\n' "$FULL_UID" "$PUB/uid_${FULL_UID}.conf" > "$KERNEL_MAP" 2>/dev/null || true
+    fi
+}
+
+cmd_clone_sync() {
+    local PKG="$1" UID_USER="$2" PRESET="${3:-random}" NOTE_B64="${4:-}"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] && { echo "ERR:Usage: clone-sync <pkg> <userId> [preset] [note_b64]"; exit 1; }
+    local CDIR="$CLONE_STORE/u$UID_USER/$PKG"
+    local CONF="$CDIR/profile.conf"
+    local META="$CDIR/meta.conf"
+    mkdir -p "$CDIR"
+    local NOW_STR="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '2027-01-01 00:00:00')"
+
+    if [ ! -f "$CONF" ]; then
+        local NEW_SSAID="$(rand_hex 8)"
+        local NEW_SOC="$(rand_hex 4)"
+        local NEW_BOOT="$(rand_hex 16)"
+        if [ "$PRESET" = "random" ]; then
+            PRESET="$(default_db_preset)"
+        fi
+        write_preset "$CONF" "$PRESET" "$NEW_SSAID" "$NEW_SOC" "$NEW_BOOT" 1 1 1
+        printf 'CREATED_AT=%s\nUPDATED_AT=%s\nLAST_BACKUP_AT=\nNOTES_B64=%s\n' "$NOW_STR" "$NOW_STR" "$NOTE_B64" > "$META"
+    else
+        if [ "$PRESET" != "keep" ] && [ -n "$PRESET" ]; then
+            local CUR_SSAID="$(sed -n 's/^SSAID=//p' "$CONF" | head -n 1)"
+            local CUR_SOC="$(sed -n 's/^SOC_SERIAL=//p' "$CONF" | head -n 1)"
+            local CUR_BOOT="$(sed -n 's/^BOOT_ID=//p' "$CONF" | head -n 1)"
+            [ -z "$CUR_SSAID" ] && CUR_SSAID="$(rand_hex 8)"
+            [ -z "$CUR_SOC" ] && CUR_SOC="$(rand_hex 4)"
+            [ -z "$CUR_BOOT" ] && CUR_BOOT="$(rand_hex 16)"
+            [ "$PRESET" = "random" ] && PRESET="$(default_db_preset)"
+            write_preset "$CONF" "$PRESET" "$CUR_SSAID" "$CUR_SOC" "$CUR_BOOT" 1 1 1
+        fi
+        local CREATED="$(sed -n 's/^CREATED_AT=//p' "$META" 2>/dev/null | head -n 1)"
+        local LAST_BK="$(sed -n 's/^LAST_BACKUP_AT=//p' "$META" 2>/dev/null | head -n 1)"
+        local PREV_NOTE="$(sed -n 's/^NOTES_B64=//p' "$META" 2>/dev/null | head -n 1)"
+        [ -z "$CREATED" ] && CREATED="$NOW_STR"
+        [ -n "$NOTE_B64" ] || NOTE_B64="$PREV_NOTE"
+        printf 'CREATED_AT=%s\nUPDATED_AT=%s\nLAST_BACKUP_AT=%s\nNOTES_B64=%s\n' "$CREATED" "$NOW_STR" "$LAST_BK" "$NOTE_B64" > "$META"
+    fi
+    clone_apply_runtime "$PKG" "$UID_USER" "$CONF"
+    echo "OK:clone-sync $PKG u$UID_USER"
+}
+
+cmd_clone_info() {
+    local PKG="$1" UID_USER="$2"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] && { echo "ERR:Usage: clone-info <pkg> <userId>"; exit 1; }
+    local CDIR="$CLONE_STORE/u$UID_USER/$PKG"
+    local CONF="$CDIR/profile.conf"
+    local META="$CDIR/meta.conf"
+    if [ ! -f "$CONF" ]; then
+        cmd_clone_sync "$PKG" "$UID_USER" "random" "" >/dev/null
+    fi
+    local PRESET="$(sed -n 's/^PRESET=//p' "$CONF" | head -n 1)"
+    local MODEL="$(sed -n 's/^MODEL=//p' "$CONF" | head -n 1)"
+    local BRAND="$(sed -n 's/^BRAND=//p' "$CONF" | head -n 1)"
+    local SSAID="$(sed -n 's/^SSAID=//p' "$CONF" | head -n 1)"
+    local FULL_UID="$(get_clone_uid "$PKG" "$UID_USER")"
+    local CREATED="$(sed -n 's/^CREATED_AT=//p' "$META" 2>/dev/null | head -n 1)"
+    local UPDATED="$(sed -n 's/^UPDATED_AT=//p' "$META" 2>/dev/null | head -n 1)"
+    local LAST_BK="$(sed -n 's/^LAST_BACKUP_AT=//p' "$META" 2>/dev/null | head -n 1)"
+    local NOTES_B64="$(sed -n 's/^NOTES_B64=//p' "$META" 2>/dev/null | head -n 1)"
+    printf 'PRESET=%s\nMODEL=%s\nBRAND=%s\nSSAID=%s\nFULL_UID=%s\nCREATED_AT=%s\nUPDATED_AT=%s\nLAST_BACKUP_AT=%s\nNOTES_B64=%s\n' \
+        "$PRESET" "$MODEL" "$BRAND" "$SSAID" "$FULL_UID" "$CREATED" "$UPDATED" "$LAST_BK" "$NOTES_B64"
+}
+
+cmd_clone_set_device() {
+    local PKG="$1" UID_USER="$2" PRESET="$3"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] || [ -z "$PRESET" ] && { echo "ERR:Usage: clone-set-device <pkg> <userId> <preset>"; exit 1; }
+    am force-stop --user "$UID_USER" "$PKG" >/dev/null 2>&1 || true
+    cmd_clone_sync "$PKG" "$UID_USER" "$PRESET" "" >/dev/null
+    echo "OK:clone-set-device $PKG u$UID_USER $PRESET"
+}
+
+cmd_clone_set_note() {
+    local PKG="$1" UID_USER="$2" NOTE_B64="${3:-}"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] && { echo "ERR:Usage: clone-set-note <pkg> <userId> [note_b64]"; exit 1; }
+    local CDIR="$CLONE_STORE/u$UID_USER/$PKG"
+    local META="$CDIR/meta.conf"
+    [ -f "$CDIR/profile.conf" ] || cmd_clone_sync "$PKG" "$UID_USER" "random" "" >/dev/null
+    local NOW_STR="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '2027-01-01 00:00:00')"
+    local CREATED="$(sed -n 's/^CREATED_AT=//p' "$META" 2>/dev/null | head -n 1)"
+    local LAST_BK="$(sed -n 's/^LAST_BACKUP_AT=//p' "$META" 2>/dev/null | head -n 1)"
+    [ -z "$CREATED" ] && CREATED="$NOW_STR"
+    printf 'CREATED_AT=%s\nUPDATED_AT=%s\nLAST_BACKUP_AT=%s\nNOTES_B64=%s\n' "$CREATED" "$NOW_STR" "$LAST_BK" "$NOTE_B64" > "$META"
+    echo "OK:clone-set-note $PKG u$UID_USER"
+}
+
+cmd_clone_regen_ssaid() {
+    local PKG="$1" UID_USER="$2"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] && { echo "ERR:Usage: clone-regen-ssaid <pkg> <userId>"; exit 1; }
+    local CDIR="$CLONE_STORE/u$UID_USER/$PKG"
+    local CONF="$CDIR/profile.conf"
+    [ -f "$CONF" ] || cmd_clone_sync "$PKG" "$UID_USER" "random" "" >/dev/null
+    local PRESET="$(sed -n 's/^PRESET=//p' "$CONF" | head -n 1)"
+    local NEW_SSAID="$(rand_hex 8)"
+    local NEW_SOC="$(rand_hex 4)"
+    local NEW_BOOT="$(rand_hex 16)"
+    am force-stop --user "$UID_USER" "$PKG" >/dev/null 2>&1 || true
+    write_preset "$CONF" "${PRESET:-stock}" "$NEW_SSAID" "$NEW_SOC" "$NEW_BOOT" 1 1 1
+    cmd_clone_sync "$PKG" "$UID_USER" "keep" "" >/dev/null
+    echo "OK:SSAID=$NEW_SSAID"
+}
+
+cmd_clone_clean() {
+    local PKG="$1" UID_USER="$2"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] && { echo "ERR:Usage: clone-clean <pkg> <userId>"; exit 1; }
+    am force-stop --user "$UID_USER" "$PKG" >/dev/null 2>&1 || true
+    local CLEANED=0
+    for cdir in         "/data/user/$UID_USER/$PKG/cache"         "/data/user/$UID_USER/$PKG/code_cache"         "/data/user_de/$UID_USER/$PKG/cache"         "/data/user_de/$UID_USER/$PKG/code_cache"         "/data/media/$UID_USER/Android/data/$PKG/cache"         "/sdcard/Android/data/$PKG/cache"; do
+        if [ -d "$cdir" ]; then
+            rm -rf "$cdir"/* 2>/dev/null || true
+            CLEANED=$((CLEANED + 1))
+        fi
+    done
+    # Remove known residue/tracking folders in clone's user storage & shared storage
+    for base in "/data/media/$UID_USER" "/data/media/0"; do
+        [ -d "$base" ] || continue
+        for pat in $HIDDEN_PATS; do
+            for f in "$base"/$pat "$base"/Download/$pat "$base"/Documents/$pat "$base"/Android/data/$pat; do
+                [ -e "$f" ] && { rm -rf "$f" 2>/dev/null || true; CLEANED=$((CLEANED + 1)); }
+            done
+        done
+    done
+    clean_sdcard_scan_bait
+    echo "OK:cleaned=$CLEANED"
+}
+
+cmd_clone_clean_all() {
+    local TOTAL=0
+    if [ -d "$CLONE_STORE" ]; then
+        for udir in "$CLONE_STORE"/u*; do
+            [ -d "$udir" ] || continue
+            local UID_USER="${udir##*/u}"
+            for pdir in "$udir"/*; do
+                [ -d "$pdir" ] || continue
+                local PKG="$(basename "$pdir")"
+                cmd_clone_clean "$PKG" "$UID_USER" >/dev/null 2>&1 || true
+                TOTAL=$((TOTAL + 1))
+            done
+        done
+    fi
+    clean_sdcard_scan_bait
+    echo "OK:cleaned_clones=$TOTAL"
+}
+
+cmd_clone_remove() {
+    local PKG="$1" UID_USER="$2"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] && { echo "ERR:Usage: clone-remove <pkg> <userId>"; exit 1; }
+    local FULL_UID="$(get_clone_uid "$PKG" "$UID_USER")"
+    if [ -n "$FULL_UID" ]; then
+        rm -f "$PUB/uid_${FULL_UID}.conf" 2>/dev/null || true
+        [ -w "$KERNEL_MAP" ] && printf 'del:%s\n' "$FULL_UID" > "$KERNEL_MAP" 2>/dev/null || true
+    fi
+    rm -rf "$CLONE_STORE/u$UID_USER/$PKG" 2>/dev/null || true
+    rmdir "$CLONE_STORE/u$UID_USER" 2>/dev/null || true
+    echo "OK:removed $PKG u$UID_USER"
+}
+
+cmd_clone_backup() {
+    local PKG="$1" UID_USER="$2" NOTE_B64="${3:-}"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] && { echo "ERR:Usage: clone-backup <pkg> <userId> [note_b64]"; exit 1; }
+    local CDIR="$CLONE_STORE/u$UID_USER/$PKG"
+    local CONF="$CDIR/profile.conf"
+    local META="$CDIR/meta.conf"
+    [ -f "$CONF" ] || cmd_clone_sync "$PKG" "$UID_USER" "random" "$NOTE_B64" >/dev/null
+
+    local FULL_UID="$(get_clone_uid "$PKG" "$UID_USER")"
+    local BK_DIR="$BACKUP_ROOT/clones/u$UID_USER/$PKG"
+    mkdir -p "$BK_DIR"
+    local TS="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo 0)"
+    local NOW_STR="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$TS")"
+    local BASE_NAME="${PKG}-u${UID_USER}-${TS}"
+    local OUT_TAR="$BK_DIR/${BASE_NAME}.tar.gz"
+    local OUT_META="$BK_DIR/${BASE_NAME}.meta"
+    local STAGE="$STORE/.tmp_cbk_$$"
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE/meta" "$STAGE/data" "$STAGE/user_de" "$STAGE/keystore"
+
+    am force-stop --user "$UID_USER" "$PKG" >/dev/null 2>&1 || true
+    cp -f "$CONF" "$STAGE/meta/profile.conf"
+    [ -f "$META" ] && cp -f "$META" "$STAGE/meta/meta.conf"
+    printf 'PKG=%s\nUSER_ID=%s\nDATE=%s\nNOTES_B64=%s\n' "$PKG" "$UID_USER" "$NOW_STR" "$NOTE_B64" > "$STAGE/meta/backup.info"
+
+    [ -d "/data/user/$UID_USER/$PKG" ] && tar -cf - --exclude='cache/*' --exclude='code_cache/*' --exclude='./lib' -C "/data/user/$UID_USER/$PKG" . 2>/dev/null | tar -xf - -C "$STAGE/data" 2>/dev/null
+    [ -d "/data/user_de/$UID_USER/$PKG" ] && tar -cf - --exclude='cache/*' --exclude='code_cache/*' -C "/data/user_de/$UID_USER/$PKG" . 2>/dev/null | tar -xf - -C "$STAGE/user_de" 2>/dev/null
+    [ -f "/data/system/users/$UID_USER/settings_ssaid.xml" ] && cp -f "/data/system/users/$UID_USER/settings_ssaid.xml" "$STAGE/meta/settings_ssaid.xml" 2>/dev/null || true
+    if [ -n "$FULL_UID" ] && [ -d "/data/misc/keystore/user_$UID_USER" ]; then
+        cp -f "/data/misc/keystore/user_$UID_USER/${FULL_UID}_"* "$STAGE/keystore/" 2>/dev/null || true
+    fi
+
+    tar -czf "$OUT_TAR" -C "$STAGE" . 2>/dev/null
+    local RC=$?
+    rm -rf "$STAGE"
+    if [ "$RC" -eq 0 ] && [ -s "$OUT_TAR" ]; then
+        local MODEL="$(sed -n 's/^MODEL=//p' "$CONF" | head -n 1)"
+        local SSAID="$(sed -n 's/^SSAID=//p' "$CONF" | head -n 1)"
+        [ -n "$NOTE_B64" ] || NOTE_B64="$(sed -n 's/^NOTES_B64=//p' "$META" 2>/dev/null | head -n 1)"
+        printf 'TAR=%s\nDATE=%s\nMODEL=%s\nSSAID=%s\nNOTES_B64=%s\n' "$OUT_TAR" "$NOW_STR" "$MODEL" "$SSAID" "$NOTE_B64" > "$OUT_META"
+        # Update LAST_BACKUP_AT in clone meta.conf
+        local CREATED="$(sed -n 's/^CREATED_AT=//p' "$META" 2>/dev/null | head -n 1)"
+        local UPDATED="$(sed -n 's/^UPDATED_AT=//p' "$META" 2>/dev/null | head -n 1)"
+        printf 'CREATED_AT=%s\nUPDATED_AT=%s\nLAST_BACKUP_AT=%s\nNOTES_B64=%s\n' "${CREATED:-$NOW_STR}" "${UPDATED:-$NOW_STR}" "$NOW_STR" "$NOTE_B64" > "$META"
+        ensure_backup_perms "$BACKUP_ROOT"
+        echo "OK:$OUT_TAR"
+    else
+        rm -f "$OUT_TAR" 2>/dev/null || true
+        echo "ERR:Backup failed rc=$RC"
+        exit 1
+    fi
+}
+
+cmd_clone_list_backups() {
+    local PKG="$1" UID_USER="$2"
+    local BK_DIR="$BACKUP_ROOT/clones/u$UID_USER/$PKG"
+    [ -d "$BK_DIR" ] || return 0
+    for mf in "$BK_DIR"/*.meta; do
+        [ -f "$mf" ] || continue
+        local TAR="$(sed -n 's/^TAR=//p' "$mf" | head -n 1)"
+        [ -f "$TAR" ] || continue
+        local DT="$(sed -n 's/^DATE=//p' "$mf" | head -n 1)"
+        local MDL="$(sed -n 's/^MODEL=//p' "$mf" | head -n 1)"
+        local NB64="$(sed -n 's/^NOTES_B64=//p' "$mf" | head -n 1)"
+        printf '%s|%s|%s|%s\n' "$TAR" "$DT" "$MDL" "$NB64"
+    done
+}
+
+cmd_clone_restore() {
+    local PKG="$1" UID_USER="$2" TAR_PATH="$3"
+    [ -z "$PKG" ] || [ -z "$UID_USER" ] || [ -z "$TAR_PATH" ] && { echo "ERR:Usage: clone-restore <pkg> <userId> <tar_path>"; exit 1; }
+    [ -f "$TAR_PATH" ] || { echo "ERR:Backup not found: $TAR_PATH"; exit 1; }
+    local FULL_UID="$(get_clone_uid "$PKG" "$UID_USER")"
+    [ -n "$FULL_UID" ] || { echo "ERR:Clone $PKG u$UID_USER not installed"; exit 1; }
+
+    local CDIR="$CLONE_STORE/u$UID_USER/$PKG"
+    mkdir -p "$CDIR"
+    local STAGE="$STORE/.tmp_crst_$$"
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE"
+    tar -xzf "$TAR_PATH" -C "$STAGE" 2>/dev/null || { rm -rf "$STAGE"; echo "ERR:Extract failed"; exit 1; }
+
+    am force-stop --user "$UID_USER" "$PKG" >/dev/null 2>&1 || true
+    local APP_CTX="$(read_path_ctx "/data/user/$UID_USER/$PKG")"
+    [ -z "$APP_CTX" ] && APP_CTX="u:object_r:app_data_file:s0"
+
+    if [ -d "$STAGE/data" ]; then
+        rm -rf "/data/user/$UID_USER/$PKG"/* 2>/dev/null || true
+        cp -af "$STAGE/data"/. "/data/user/$UID_USER/$PKG"/ 2>/dev/null || true
+        chown -R "$FULL_UID:$FULL_UID" "/data/user/$UID_USER/$PKG" 2>/dev/null || true
+        apply_dir_ctx "/data/user/$UID_USER/$PKG" "$APP_CTX"
+    fi
+    if [ -d "$STAGE/user_de" ]; then
+        rm -rf "/data/user_de/$UID_USER/$PKG"/* 2>/dev/null || true
+        cp -af "$STAGE/user_de"/. "/data/user_de/$UID_USER/$PKG"/ 2>/dev/null || true
+        chown -R "$FULL_UID:$FULL_UID" "/data/user_de/$UID_USER/$PKG" 2>/dev/null || true
+        apply_dir_ctx "/data/user_de/$UID_USER/$PKG" "$APP_CTX"
+    fi
+    if [ -f "$STAGE/meta/profile.conf" ]; then
+        cp -f "$STAGE/meta/profile.conf" "$CDIR/profile.conf"
+    fi
+    if [ -f "$STAGE/meta/meta.conf" ]; then
+        cp -f "$STAGE/meta/meta.conf" "$CDIR/meta.conf"
+    fi
+    if [ -d "$STAGE/keystore" ] && [ -d "/data/misc/keystore/user_$UID_USER" ]; then
+        rm -f "/data/misc/keystore/user_$UID_USER/${FULL_UID}_"* 2>/dev/null || true
+        for kf in "$STAGE/keystore"/*; do
+            [ -f "$kf" ] || continue
+            local BN="$(basename "$kf")"
+            local SUFFIX="${BN#*_}"
+            cp -f "$kf" "/data/misc/keystore/user_$UID_USER/${FULL_UID}_${SUFFIX}" 2>/dev/null || true
+        done
+    fi
+    [ -f "$CDIR/profile.conf" ] && clone_apply_runtime "$PKG" "$UID_USER" "$CDIR/profile.conf"
+    rm -rf "$STAGE"
+    echo "OK:restored $PKG u$UID_USER"
+}
+
+cmd_clone_backup_all() {
+    local NOTE_B64="${1:-}"
+    local BK_DIR="$BACKUP_ROOT/bulk"
+    mkdir -p "$BK_DIR"
+    local TS="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo 0)"
+    local NOW_STR="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$TS")"
+    local OUT_TAR="$BK_DIR/multiapps-bulk-${TS}.tar.gz"
+    local OUT_META="$BK_DIR/multiapps-bulk-${TS}.meta"
+    local STAGE="$STORE/.tmp_bulk_$$"
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE/clones"
+    local CNT=0
+    if [ -d "$CLONE_STORE" ]; then
+        for udir in "$CLONE_STORE"/u*; do
+            [ -d "$udir" ] || continue
+            local UID_USER="${udir##*/u}"
+            for pdir in "$udir"/*; do
+                [ -d "$pdir" ] || continue
+                local PKG="$(basename "$pdir")"
+                [ -d "/data/user/$UID_USER/$PKG" ] || continue
+                local SUB="$STAGE/clones/u$UID_USER/$PKG"
+                mkdir -p "$SUB/meta" "$SUB/data" "$SUB/user_de"
+                am force-stop --user "$UID_USER" "$PKG" >/dev/null 2>&1 || true
+                cp -af "$pdir"/. "$SUB/meta"/ 2>/dev/null || true
+                tar -cf - --exclude='cache/*' --exclude='code_cache/*' --exclude='./lib' -C "/data/user/$UID_USER/$PKG" . 2>/dev/null | tar -xf - -C "$SUB/data" 2>/dev/null
+                [ -d "/data/user_de/$UID_USER/$PKG" ] && tar -cf - --exclude='cache/*' --exclude='code_cache/*' -C "/data/user_de/$UID_USER/$PKG" . 2>/dev/null | tar -xf - -C "$SUB/user_de" 2>/dev/null
+                CNT=$((CNT + 1))
+            done
+        done
+    fi
+    if [ "$CNT" -eq 0 ]; then
+        rm -rf "$STAGE"
+        echo "ERR:No active clones to backup"
+        exit 1
+    fi
+    tar -czf "$OUT_TAR" -C "$STAGE" . 2>/dev/null
+    rm -rf "$STAGE"
+    printf 'TAR=%s\nDATE=%s\nCOUNT=%s\nNOTES_B64=%s\n' "$OUT_TAR" "$NOW_STR" "$CNT" "$NOTE_B64" > "$OUT_META"
+    ensure_backup_perms "$BACKUP_ROOT"
+    echo "OK:$OUT_TAR ($CNT clones)"
+}
+
+cmd_clone_list_bulk() {
+    local BK_DIR="$BACKUP_ROOT/bulk"
+    [ -d "$BK_DIR" ] || return 0
+    for mf in "$BK_DIR"/*.meta; do
+        [ -f "$mf" ] || continue
+        local TAR="$(sed -n 's/^TAR=//p' "$mf" | head -n 1)"
+        [ -f "$TAR" ] || continue
+        local DT="$(sed -n 's/^DATE=//p' "$mf" | head -n 1)"
+        local CNT="$(sed -n 's/^COUNT=//p' "$mf" | head -n 1)"
+        local NB64="$(sed -n 's/^NOTES_B64=//p' "$mf" | head -n 1)"
+        printf '%s|%s|%s|%s\n' "$TAR" "$DT" "$CNT" "$NB64"
+    done
+}
+
+cmd_clone_restore_all() {
+    local TAR_PATH="$1"
+    [ -f "$TAR_PATH" ] || { echo "ERR:Bulk archive not found"; exit 1; }
+    local STAGE="$STORE/.tmp_bulkrst_$$"
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE"
+    tar -xzf "$TAR_PATH" -C "$STAGE" 2>/dev/null || { rm -rf "$STAGE"; echo "ERR:Extract failed"; exit 1; }
+    local CNT=0
+    for udir in "$STAGE"/clones/u*; do
+        [ -d "$udir" ] || continue
+        local UID_USER="${udir##*/u}"
+        for pdir in "$udir"/*; do
+            [ -d "$pdir" ] || continue
+            local PKG="$(basename "$pdir")"
+            local FULL_UID="$(get_clone_uid "$PKG" "$UID_USER")"
+            [ -n "$FULL_UID" ] || continue
+            am force-stop --user "$UID_USER" "$PKG" >/dev/null 2>&1 || true
+            mkdir -p "$CLONE_STORE/u$UID_USER/$PKG"
+            [ -d "$pdir/meta" ] && cp -af "$pdir/meta"/. "$CLONE_STORE/u$UID_USER/$PKG"/ 2>/dev/null || true
+            local APP_CTX="u:object_r:app_data_file:s0"
+            if [ -d "$pdir/data" ] && [ -d "/data/user/$UID_USER/$PKG" ]; then
+                rm -rf "/data/user/$UID_USER/$PKG"/* 2>/dev/null || true
+                cp -af "$pdir/data"/. "/data/user/$UID_USER/$PKG"/ 2>/dev/null || true
+                chown -R "$FULL_UID:$FULL_UID" "/data/user/$UID_USER/$PKG" 2>/dev/null || true
+                apply_dir_ctx "/data/user/$UID_USER/$PKG" "$APP_CTX"
+            fi
+            if [ -d "$pdir/user_de" ] && [ -d "/data/user_de/$UID_USER/$PKG" ]; then
+                rm -rf "/data/user_de/$UID_USER/$PKG"/* 2>/dev/null || true
+                cp -af "$pdir/user_de"/. "/data/user_de/$UID_USER/$PKG"/ 2>/dev/null || true
+                chown -R "$FULL_UID:$FULL_UID" "/data/user_de/$UID_USER/$PKG" 2>/dev/null || true
+                apply_dir_ctx "/data/user_de/$UID_USER/$PKG" "$APP_CTX"
+            fi
+            [ -f "$CLONE_STORE/u$UID_USER/$PKG/profile.conf" ] && clone_apply_runtime "$PKG" "$UID_USER" "$CLONE_STORE/u$UID_USER/$PKG/profile.conf"
+            CNT=$((CNT + 1))
+        done
+    done
+    rm -rf "$STAGE"
+    echo "OK:restored_clones=$CNT"
+}
+
 case "$1" in
+    clone-sync) shift; cmd_clone_sync "$@" ;;
+    clone-info) shift; cmd_clone_info "$@" ;;
+    clone-set-device) shift; cmd_clone_set_device "$@" ;;
+    clone-set-note) shift; cmd_clone_set_note "$@" ;;
+    clone-regen-ssaid) shift; cmd_clone_regen_ssaid "$@" ;;
+    clone-clean) shift; cmd_clone_clean "$@" ;;
+    clone-clean-all) shift; cmd_clone_clean_all "$@" ;;
+    clone-remove) shift; cmd_clone_remove "$@" ;;
+    clone-backup) shift; cmd_clone_backup "$@" ;;
+    clone-list-backups) shift; cmd_clone_list_backups "$@" ;;
+    clone-restore) shift; cmd_clone_restore "$@" ;;
+    clone-backup-all) shift; cmd_clone_backup_all "$@" ;;
+    clone-list-bulk) shift; cmd_clone_list_bulk "$@" ;;
+    clone-restore-all) shift; cmd_clone_restore_all "$@" ;;
+
     create)        cmd_create "$2" "$3" "$4" "$5" ;;
     switch)        cmd_switch "$2" "$3" ;;
     delete)        cmd_delete "$2" "$3" ;;
