@@ -1,12 +1,10 @@
 #!/system/bin/sh
 # sys_cfg_sync - Rootless-compatible AOSP worker daemon (u:r:sys_cfg_sync:s0) for zero-prompt, zero-AVC App Profiles UI + native BRENE/SUSFS v2.4.0 hardening
 APP_IPC="/data/data/com.android.stealthprofiles/files/ipc"
-SETTINGS_IPC="/data/misc/user/0/stealth_ipc"
 CTL="/system/bin/sys_cfg_ctl"
 SUSFS="/system/bin/sys_fs_ctl"
 mkdir -p /data/misc/stealth_profiles/.tmp 2>/dev/null
-chmod 711 /data/misc/stealth_profiles
-chmod 700 /data/misc/stealth_profiles/.tmp 2>/dev/null
+chmod 700 /data/misc/stealth_profiles /data/misc/stealth_profiles/.tmp 2>/dev/null
 export TMPDIR="/data/misc/stealth_profiles/.tmp"
 
 
@@ -410,10 +408,6 @@ sync_global_uptime_boot() {
 }
 sync_global_uptime_boot
 
-mkdir -p /data/misc/user/0/stealth_ipc 2>/dev/null
-chown 1000:1000 /data/misc/user/0/stealth_ipc 2>/dev/null
-chmod 0700 /data/misc/user/0/stealth_ipc 2>/dev/null
-chcon u:object_r:misc_user_data_file:s0 /data/misc/user/0/stealth_ipc 2>/dev/null
 LAST_PKG_MTIME="$(stat -c %Y /data/system/packages.xml 2>/dev/null || echo 0)"
 PKG_TICK=0
 UP_TICK=0
@@ -423,10 +417,6 @@ preinstall_finasu_once
 while true; do
     if [ -s "$APP_IPC/.req" ]; then
         process_queue "$APP_IPC"
-        BURST=25
-    fi
-    if [ -s "$SETTINGS_IPC/.req" ]; then
-        process_queue "$SETTINGS_IPC"
         BURST=25
     fi
     if [ "$BURST" -gt 0 ]; then
