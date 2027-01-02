@@ -307,6 +307,12 @@ apply_brene_susfs() {
     } > /data/misc/stealth_profiles/.tmp/fs_guard.status 2>/dev/null
 }
 
+_bw=0
+while [ "$_bw" -lt 60 ]; do
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] && break
+    _bw=$((_bw + 1))
+    sleep 1
+done
 harmonize_finasu_modules
 apply_brene_susfs
 "$CTL" sync-all >/dev/null 2>&1

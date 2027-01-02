@@ -2325,7 +2325,14 @@ cmd_sync_all() {
         sleep 1
     done
     BATCH_HIDE_DEV="$(_read_boot_sec_key rom_stealth_hide_dev_apps)"
-    pm list packages -U 2>/dev/null | sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\)$/\1 \2/p' > "$STORE/.tmp/pkg_uids.txt"
+    local _pw=0
+    : > "$STORE/.tmp/pkg_uids.txt"
+    while [ "$_pw" -lt 30 ]; do
+        pm list packages -U 2>/dev/null | sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\)$/\1 \2/p' > "$STORE/.tmp/pkg_uids.txt"
+        [ -s "$STORE/.tmp/pkg_uids.txt" ] && break
+        _pw=$((_pw + 1))
+        sleep 1
+    done
     for d in "$STORE"/*; do
         [ -d "$d" ] || continue
         [ -f "$d/meta.conf" ] || continue
