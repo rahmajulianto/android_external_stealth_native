@@ -307,9 +307,9 @@ apply_brene_susfs() {
     } > /data/misc/stealth_profiles/.tmp/fs_guard.status 2>/dev/null
 }
 
-"$CTL" sync-all >/dev/null 2>&1
 harmonize_finasu_modules
 apply_brene_susfs
+"$CTL" sync-all >/dev/null 2>&1
 AUTO_PROF_BOOT="$(settings get secure rom_stealth_auto_profile 2>/dev/null | tr -d '\015\012')"
 if [ "$AUTO_PROF_BOOT" = "1" ]; then
     AUTO_MODE_BOOT="$(settings get secure rom_stealth_auto_profile_mode 2>/dev/null | tr -d '\015\012')"
@@ -409,6 +409,7 @@ sync_global_uptime_boot() {
 sync_global_uptime_boot
 
 LAST_PKG_MTIME="$(stat -c %Y /data/system/packages.xml 2>/dev/null || echo 0)"
+LAST_GLOBAL_MTIME="$(stat -c %Y /data/system/users/0/settings_global.xml 2>/dev/null || echo 0)"
 PKG_TICK=0
 UP_TICK=0
 BURST=0
@@ -443,8 +444,13 @@ while true; do
         if [ "$PKG_TICK" -ge 5 ]; then
             PKG_TICK=0
             CUR_MOD_SIG="$(modules_state_sig)"
-            CUR_GUARD_EN="$(settings get global rom_stealth_module_guard 2>/dev/null | tr -d '\015\012')"
-            [ "$CUR_GUARD_EN" = "0" ] || CUR_GUARD_EN="1"
+            CUR_GLOBAL_MTIME="$(stat -c %Y /data/system/users/0/settings_global.xml 2>/dev/null || echo 0)"
+            CUR_GUARD_EN="$LAST_GUARD_EN"
+            if [ "$CUR_GLOBAL_MTIME" != "$LAST_GLOBAL_MTIME" ] || [ -z "$CUR_GUARD_EN" ]; then
+                LAST_GLOBAL_MTIME="$CUR_GLOBAL_MTIME"
+                CUR_GUARD_EN="$(settings get global rom_stealth_module_guard 2>/dev/null | tr -d '\015\012')"
+                [ "$CUR_GUARD_EN" = "0" ] || CUR_GUARD_EN="1"
+            fi
             if [ "$CUR_MOD_SIG" != "$LAST_MOD_SIG" ] || [ "$CUR_GUARD_EN" != "$LAST_GUARD_EN" ]; then
                 PREV_EXT_SUSFS="$LAST_EXT_SUSFS"
                 harmonize_finasu_modules

@@ -300,62 +300,89 @@ sync_launcher_enrolled() {
     done
 }
 
+_read_boot_sec_key() {
+    local KEY="$1" VAL=""
+    if [ "${SYNC_ALL_BATCH:-0}" = "1" ] && [ -f "$STORE/.tmp/boot_sec.txt" ]; then
+        VAL="$(awk -F'=' -v k="$KEY" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$STORE/.tmp/boot_sec.txt" 2>/dev/null)"
+    else
+        VAL="$(settings get secure "$KEY" 2>/dev/null)"
+    fi
+    [ "$VAL" = "null" ] && VAL=""
+    printf '%s' "$VAL"
+}
+
+_resolve_csv_uids() {
+    local CSV="$1" UID_FILE="$2"
+    [ -n "$CSV" ] || return 0
+    awk -v csv="$CSV" '
+        NR == FNR { uid[$1] = $2; next }
+        END {
+            n = split(csv, arr, ",")
+            out = ""
+            for (i = 1; i <= n; i++) {
+                p = arr[i]
+                if (p == "") continue
+                u = uid[p] + 0
+                if (u >= 10000 && !(u in seen)) {
+                    seen[u] = 1
+                    out = (out == "" ? u : out "," u)
+                }
+            }
+            print out
+        }
+    ' "$UID_FILE" /dev/null 2>/dev/null
+}
+
 sync_kernel_stealth_lists() {
     [ -w "$KERNEL_MAP" ] || return 0
-    local CSV UIDS P U AUTO_PROT AUTO_EXCL THIRD_PARTY
-    AUTO_PROT="$(settings get secure rom_stealth_auto_protect 2>/dev/null)"
-    [ -z "$AUTO_PROT" ] || [ "$AUTO_PROT" = "null" ] && AUTO_PROT="1"
-    AUTO_EXCL="$(settings get secure rom_stealth_auto_protect_excluded 2>/dev/null)"
-    [ "$AUTO_EXCL" = "null" ] && AUTO_EXCL=""
+    local CSV UIDS P AUTO_PROT AUTO_EXCL THIRD_PARTY UID_FILE OWN_UID_FILE=0
+    AUTO_PROT="$(_read_boot_sec_key rom_stealth_auto_protect)"
+    [ -z "$AUTO_PROT" ] && AUTO_PROT="1"
+    AUTO_EXCL="$(_read_boot_sec_key rom_stealth_auto_protect_excluded)"
+
+    UID_FILE="$STORE/.tmp/pkg_uids.txt"
+    if [ "${SYNC_ALL_BATCH:-0}" != "1" ] || [ ! -s "$UID_FILE" ]; then
+        pm list packages -U 2>/dev/null | sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\)$/\1 \2/p' > "$UID_FILE"
+        OWN_UID_FILE=1
+    fi
     THIRD_PARTY="$(pm list packages -3 2>/dev/null | sed 's/^package://')"
+    local THIRD_PARTY_CSV=""
+    local THIRD_PARTY_PROT_CSV=""
+    for P in $THIRD_PARTY; do
+        [ -n "$P" ] || continue
+        if [ "$P" != "com.resukisu.resukisu" ]; then
+            THIRD_PARTY_CSV="${THIRD_PARTY_CSV:+$THIRD_PARTY_CSV,}$P"
+        fi
+        case "$P" in
+            com.resukisu.resukisu|org.bakasu.bakasu|me.yuki.fina|me.yuki.fina.pr|com.android.stealthprofiles|com.nusantara.stealthlocation) continue ;;
+        esac
+        case ",$AUTO_EXCL," in
+            *",$P,"*) continue ;;
+        esac
+        THIRD_PARTY_PROT_CSV="${THIRD_PARTY_PROT_CSV:+$THIRD_PARTY_PROT_CSV,}$P"
+    done
 
     for PAIR in "rom_stealth_hide_dev_apps:hide_dev" "rom_stealth_hide_applist_apps:hide_al" "rom_stealth_strict_applist_apps:strict_al" "rom_stealth_iso_storage_apps:iso_storage" "rom_stealth_hidden_packages:hidden_pkgs"; do
         local SKEY="${PAIR%%:*}"
         local PREFIX="${PAIR#*:}"
-        CSV="$(settings get secure "$SKEY" 2>/dev/null)"
-        [ "$CSV" = "null" ] && CSV=""
+        CSV="$(_read_boot_sec_key "$SKEY")"
         if [ "$PREFIX" = "hidden_pkgs" ]; then
             CSV="org.bakasu.bakasu,me.yuki.fina,me.yuki.fina.pr,com.android.stealthprofiles,com.nusantara.stealthlocation,org.omnirom.omnistyle,org.lineageos.settings.doze,org.lineageos.snap,com.android.theme.nadclear.system,com.android.theme.nadclear.systemui,com.topjohnwu.magisk,me.weishu.kernelsu,org.lsposed.manager${CSV:+,$CSV}"
         elif [ "$AUTO_PROT" != "0" ] && { [ "$PREFIX" = "hide_dev" ] || [ "$PREFIX" = "hide_al" ]; }; then
-            for P in $THIRD_PARTY; do
-                case "$P" in
-                    com.resukisu.resukisu|org.bakasu.bakasu|me.yuki.fina|me.yuki.fina.pr|com.android.stealthprofiles|com.nusantara.stealthlocation) continue ;;
-                esac
-                echo ",$AUTO_EXCL," | grep -q ",$P," && continue
-                CSV="${CSV:+$CSV,}$P"
-            done
+            [ -n "$THIRD_PARTY_PROT_CSV" ] && CSV="${CSV:+$CSV,}$THIRD_PARTY_PROT_CSV"
         fi
-        UIDS=""
-        for P in $(printf '%s' "$CSV" | tr ',' ' ' | tr ' ' '
-' | sort -u); do
-            [ -n "$P" ] || continue
-            U="$(get_pkg_uid "$P")"
-            if [ -n "$U" ] && [ "$U" -ge 10000 ] 2>/dev/null; then
-                UIDS="${UIDS:+$UIDS,}$U"
-            fi
-        done
+        UIDS="$(_resolve_csv_uids "$CSV" "$UID_FILE")"
         printf '%s:%s\n' "$PREFIX" "$UIDS" > "$KERNEL_MAP" 2>/dev/null
     done
 
     # Sync always_hidden and third-party user_pkgs to match PackageManagerService.filterAppAccessLPr 1:1
-    UIDS=""
-    for P in org.bakasu.bakasu me.yuki.fina me.yuki.fina.pr org.omnirom.omnistyle org.lineageos.settings.doze com.android.theme.nadclear.system com.android.theme.nadclear.systemui; do
-        U="$(get_pkg_uid "$P")"
-        if [ -n "$U" ] && [ "$U" -ge 10000 ] 2>/dev/null; then
-            UIDS="${UIDS:+$UIDS,}$U"
-        fi
-    done
+    UIDS="$(_resolve_csv_uids "org.bakasu.bakasu,me.yuki.fina,me.yuki.fina.pr,org.omnirom.omnistyle,org.lineageos.settings.doze,com.android.theme.nadclear.system,com.android.theme.nadclear.systemui" "$UID_FILE")"
     printf 'always_hidden:%s\n' "$UIDS" > "$KERNEL_MAP" 2>/dev/null
 
-    UIDS=""
-    for P in $THIRD_PARTY; do
-        [ "$P" = "com.resukisu.resukisu" ] && continue
-        U="$(get_pkg_uid "$P")"
-        if [ -n "$U" ] && [ "$U" -ge 10000 ] 2>/dev/null; then
-            UIDS="${UIDS:+$UIDS,}$U"
-        fi
-    done
+    UIDS="$(_resolve_csv_uids "$THIRD_PARTY_CSV" "$UID_FILE")"
     printf 'user_pkgs:%s\n' "$UIDS" > "$KERNEL_MAP" 2>/dev/null
+
+    [ "$OWN_UID_FILE" = "1" ] && rm -f "$UID_FILE" 2>/dev/null
 }
 
 apply_storage_isolation() {
@@ -611,14 +638,21 @@ swap_keystore_for_uid() {
 update_os_ssaid() {
     PKG="$1"; NEW_SSAID="$2"
     [ -f "$SSAID_XML" ] && [ -n "$NEW_SSAID" ] || return 0
-    if grep -q "package=\"$PKG\"" "$SSAID_XML" 2>/dev/null; then
-        sed -i "/package=\"$PKG\"/ s/value=\"[^\"]*\"/value=\"$NEW_SSAID\"/g; /package=\"$PKG\"/ s/defaultValue=\"[^\"]*\"/defaultValue=\"$NEW_SSAID\"/g" "$SSAID_XML" 2>/dev/null
-        chown 1000:1000 "$SSAID_XML" 2>/dev/null
-        chmod 600 "$SSAID_XML" 2>/dev/null
-    fi
+    local CUR_LINE
+    CUR_LINE="$(grep "package=\"$PKG\"" "$SSAID_XML" 2>/dev/null | head -n 1)"
+    [ -n "$CUR_LINE" ] || return 0
+    case "$CUR_LINE" in
+        *"value=\"$NEW_SSAID\""*"defaultValue=\"$NEW_SSAID\""*|*"defaultValue=\"$NEW_SSAID\""*"value=\"$NEW_SSAID\""*)
+            return 0
+            ;;
+    esac
+    sed -i "/package=\"$PKG\"/ s/value=\"[^\"]*\"/value=\"$NEW_SSAID\"/g; /package=\"$PKG\"/ s/defaultValue=\"[^\"]*\"/defaultValue=\"$NEW_SSAID\"/g" "$SSAID_XML" 2>/dev/null
+    chown 1000:1000 "$SSAID_XML" 2>/dev/null
+    chmod 600 "$SSAID_XML" 2>/dev/null
 }
 
 detect_host_device() {
+    [ "${HOST_DEVICE_DETECTED:-0}" = "1" ] && return 0
     HOST_MODEL="$(getprop ro.product.model 2>/dev/null)"
     [ -z "$HOST_MODEL" ] && HOST_MODEL="$(getprop ro.product.vendor.model 2>/dev/null)"
     [ -z "$HOST_MODEL" ] && HOST_MODEL="$(getprop ro.product.system.model 2>/dev/null)"
@@ -654,6 +688,7 @@ detect_host_device() {
 
     HOST_CPU_HW="$(awk -F': *' '/^Hardware[ \t]*:/{print $2; exit}' /proc/cpuinfo 2>/dev/null | tr ' ' '_')"
     [ -z "$HOST_CPU_HW" ] && HOST_CPU_HW="${HOST_PLATFORM:-$HOST_HARDWARE}"
+    HOST_DEVICE_DETECTED=1
 }
 
 assign_host_stock_vars() {
@@ -1066,6 +1101,71 @@ publish_profile() {
     CONF="$PDIR/$PROF/profile.conf"
     [ -f "$CONF" ] || return 1
 
+    # Fast boot-sync path: if profile files and persisted secure settings already match on /data,
+    # skip redundant Binder IPCs, SettingsProvider fsyncs, and .stealth_sprop regeneration,
+    # and only repopulate volatile /proc/stealth_uid_map.
+    if [ "${SYNC_ALL_BATCH:-0}" = "1" ]; then
+        local F_SSAID="" F_DN="1" F_PRESET="" F_SOC="" F_BOOT="" F_UP="" F_RAM="" F_STOR="" F_HW="" F_BRAND="" F_INST=""
+        local _k _v
+        while IFS='=' read -r _k _v; do
+            case "$_k" in
+                SSAID) F_SSAID="$_v" ;;
+                DEEP_NATIVE) F_DN="$_v" ;;
+                PRESET) F_PRESET="$_v" ;;
+                SOC_SERIAL) F_SOC="$_v" ;;
+                BOOT_ID) F_BOOT="$_v" ;;
+                UPTIME_OFF) F_UP="$_v" ;;
+                RAM_MB) F_RAM="$_v" ;;
+                STORAGE_GB) F_STOR="$_v" ;;
+                CPU_HW) F_HW="$_v" ;;
+                BRAND) F_BRAND="$_v" ;;
+                INSTALLER_PKG) F_INST="$_v" ;;
+            esac
+        done < "$CONF"
+        local F_UID=""
+        if [ -d "/data/data/$PKG" ]; then
+            F_UID="$(stat -c %u "/data/data/$PKG" 2>/dev/null)"
+        fi
+        local F_SPROP="/data/data/$PKG/.stealth_sprop"
+        local F_PCONF="/data/data/$PKG/.stealth_profile.conf"
+        local F_NEED_FULL=0
+        if [ -z "$F_UID" ] || [ "$F_UID" -lt 10000 ] 2>/dev/null; then
+            F_NEED_FULL=1
+        elif [ "$F_INST" = "com.huawei.appmarket" ]; then
+            F_NEED_FULL=1
+        elif [ ! -f "$F_PCONF" ] || ! cmp -s "$CONF" "$F_PCONF" 2>/dev/null; then
+            F_NEED_FULL=1
+        elif [ "${F_DN:-1}" = "1" ] && { [ ! -s "$F_SPROP" ] || [ "$CONF" -nt "$F_SPROP" ]; }; then
+            F_NEED_FULL=1
+        elif [ -n "$F_SSAID" ] && ! grep -qx "rom_stealth_ssaid_${PKG}=${F_SSAID}" "$STORE/.tmp/boot_sec.txt" 2>/dev/null; then
+            F_NEED_FULL=1
+        else
+            case ",${BATCH_HIDE_DEV:-}," in
+                *",$PKG,"*) ;;
+                *) F_NEED_FULL=1 ;;
+            esac
+        fi
+        if [ "$F_NEED_FULL" = "0" ]; then
+            cmp -s "$CONF" "$PUB/$PKG.conf" 2>/dev/null || { cp -f "$CONF" "$PUB/$PKG.conf"; chmod 600 "$PUB/$PKG.conf" 2>/dev/null; }
+            cmp -s "$CONF" "$PUB/uid_$F_UID.conf" 2>/dev/null || { cp -f "$CONF" "$PUB/uid_$F_UID.conf"; chmod 600 "$PUB/uid_$F_UID.conf" 2>/dev/null; }
+            if [ -w "$KERNEL_MAP" ]; then
+                if [ "${F_DN:-1}" = "1" ] && [ -n "$F_SOC" ]; then
+                    if [ "$F_PRESET" = "stock" ]; then
+                        detect_host_device
+                        printf '%s|%s|%s|%s|%s|%s|%s|0|\n' "$F_UID" "$HOST_CPU_HW" "$F_SOC" "${F_BOOT:-00000000000000000000000000000000}" "${F_UP:-0}" "0" "$F_SPROP" > "$KERNEL_MAP" 2>/dev/null
+                    else
+                        [ -z "$F_HW" ] && { detect_host_device; F_HW="$HOST_CPU_HW"; }
+                        F_BRAND="$(printf '%s' "$F_BRAND" | tr 'A-Z' 'a-z')"
+                        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$F_UID" "$F_HW" "$F_SOC" "${F_BOOT:-00000000000000000000000000000000}" "${F_UP:-0}" "${F_RAM:-0}" "$F_SPROP" "${F_STOR:-0}" "$F_BRAND" > "$KERNEL_MAP" 2>/dev/null
+                    fi
+                else
+                    printf '%s|\n' "$F_UID" > "$KERNEL_MAP" 2>/dev/null
+                fi
+            fi
+            return 0
+        fi
+    fi
+
     # Self-heal legacy INSTALLER_PKG mismatch on existing non-Huawei profiles
     local CUR_BRAND CUR_INST
     CUR_BRAND="$(sed -n 's/^BRAND=//p' "$CONF" | head -n 1 | tr 'A-Z' 'a-z')"
@@ -1156,7 +1256,7 @@ publish_profile() {
             fi
         fi
     fi
-    sync_launcher_enrolled
+    [ "${SYNC_ALL_BATCH:-0}" = "1" ] || sync_launcher_enrolled
 }
 
 ensure_default() {
@@ -2088,7 +2188,7 @@ cmd_auto_enroll_all() {
         publish_profile "$PKG" "default" >/dev/null 2>&1
         COUNT=$((COUNT + 1))
     done
-    sync_kernel_stealth_lists >/dev/null 2>&1
+    [ "$COUNT" -gt 0 ] && sync_kernel_stealth_lists >/dev/null 2>&1
     echo "AUTO_ENROLLED:$COUNT:SKIPPED:$SKIP"
 }
 
@@ -2214,14 +2314,32 @@ cmd_get_global_uptime() {
 cmd_sync_all() {
     [ -e /proc/net/unix ] && chmod 440 /proc/net/unix 2>/dev/null
     clean_sdcard_scan_bait
+    SYNC_ALL_BATCH=1
+    detect_host_device
+    local _w=0
+    : > "$STORE/.tmp/boot_sec.txt"
+    while [ "$_w" -lt 30 ]; do
+        settings list secure 2>/dev/null > "$STORE/.tmp/boot_sec.txt"
+        [ -s "$STORE/.tmp/boot_sec.txt" ] && grep -q "=" "$STORE/.tmp/boot_sec.txt" 2>/dev/null && break
+        _w=$((_w + 1))
+        sleep 1
+    done
+    BATCH_HIDE_DEV="$(_read_boot_sec_key rom_stealth_hide_dev_apps)"
+    pm list packages -U 2>/dev/null | sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\)$/\1 \2/p' > "$STORE/.tmp/pkg_uids.txt"
     for d in "$STORE"/*; do
         [ -d "$d" ] || continue
-        PKG="$(basename "$d")"
-        ACT="$(sed -n 's/^ACTIVE=//p' "$d/meta.conf" 2>/dev/null)"
+        [ -f "$d/meta.conf" ] || continue
+        PKG="${d##*/}"
+        ACT=""
+        while IFS='=' read -r _mk _mv; do
+            if [ "$_mk" = "ACTIVE" ]; then ACT="$_mv"; break; fi
+        done < "$d/meta.conf"
         [ -n "$ACT" ] && publish_profile "$PKG" "$ACT"
     done
     sync_kernel_stealth_lists
     sync_launcher_enrolled
+    rm -f "$STORE/.tmp/boot_sec.txt" "$STORE/.tmp/pkg_uids.txt" 2>/dev/null
+    SYNC_ALL_BATCH=0
     echo "SYNC_ALL_OK"
 }
 
