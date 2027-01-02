@@ -315,13 +315,12 @@ while [ "$_bw" -lt 60 ]; do
 done
 harmonize_finasu_modules
 apply_brene_susfs
-"$CTL" sync-all >/dev/null 2>&1
-AUTO_PROF_BOOT="$(settings get secure rom_stealth_auto_profile 2>/dev/null | tr -d '\015\012')"
-if [ "$AUTO_PROF_BOOT" = "1" ]; then
-    AUTO_MODE_BOOT="$(settings get secure rom_stealth_auto_profile_mode 2>/dev/null | tr -d '\015\012')"
-    [ "$AUTO_MODE_BOOT" = "random" ] || AUTO_MODE_BOOT="stock"
-    "$CTL" auto-enroll-all "$AUTO_MODE_BOOT" >/dev/null 2>&1
+# App Profiles & Privacy is strictly manual opt-in; one-time clean up of legacy auto-enrolled stock profiles
+if [ ! -f /data/misc/stealth_profiles/.tmp/auto_profile_off_v406 ]; then
+    "$CTL" unenroll-auto >/dev/null 2>&1
+    touch /data/misc/stealth_profiles/.tmp/auto_profile_off_v406 2>/dev/null
 fi
+"$CTL" sync-all >/dev/null 2>&1
 
 process_queue() {
     QDIR="$1"
@@ -472,12 +471,8 @@ while true; do
                 if [ "$(settings get global rom_stealth_brene_enabled 2>/dev/null | tr -d '\015\012')" != "0" ] && { [ "$LAST_GUARD_EN" = "0" ] || [ "$LAST_EXT_SUSFS" != "1" ]; }; then
                     refresh_priority_uid_filter
                 fi
-                AUTO_PROF_NOW="$(settings get secure rom_stealth_auto_profile 2>/dev/null | tr -d '\015\012')"
-                if [ "$AUTO_PROF_NOW" = "1" ]; then
-                    AUTO_MODE_NOW="$(settings get secure rom_stealth_auto_profile_mode 2>/dev/null | tr -d '\015\012')"
-                    [ "$AUTO_MODE_NOW" = "random" ] || AUTO_MODE_NOW="stock"
-                    "$CTL" auto-enroll-all "$AUTO_MODE_NOW" >/dev/null 2>&1
-                fi
+                # Sync global Auto-Protect kernel UID lists (HMA/Hide Dev/Kernel Stealth) without auto-enrolling App Profiles
+                "$CTL" sync-kernel-lists >/dev/null 2>&1
             fi
         fi
         sleep 2

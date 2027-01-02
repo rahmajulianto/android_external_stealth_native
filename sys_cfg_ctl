@@ -367,7 +367,7 @@ sync_kernel_stealth_lists() {
         local PREFIX="${PAIR#*:}"
         CSV="$(_read_boot_sec_key "$SKEY")"
         if [ "$PREFIX" = "hidden_pkgs" ]; then
-            CSV="org.bakasu.bakasu,me.yuki.fina,me.yuki.fina.pr,com.android.stealthprofiles,com.nusantara.stealthlocation,org.omnirom.omnistyle,org.lineageos.settings.doze,org.lineageos.snap,com.android.theme.nadclear.system,com.android.theme.nadclear.systemui,com.topjohnwu.magisk,me.weishu.kernelsu,org.lsposed.manager${CSV:+,$CSV}"
+            CSV="org.bakasu.bakasu,me.yuki.fina,me.yuki.fina.pr,com.android.stealthprofiles,com.nusantara.stealthlocation,org.omnirom.omnistyle,org.lineageos.settings.doze,org.lineageos.snap,com.android.theme.nadclear.system,com.android.theme.nadclear.systemui,me.weishu.kernelsu,com.rifsxd.ksunext,com.shirkneko.sukisu,com.sukisu.ultra,com.topjohnwu.magisk,io.github.vvb2060.magisk,me.bmax.apatch,io.github.a13e300.ksuwebui,eu.chainfire.supersu,com.linux.permissionmanager,org.lsposed.manager,io.github.lsposed.manager,org.lsposed.lspatch,de.robv.android.xposed.installer,com.tsng.hidemyapplist,org.frknkrc44.hma_oss,com.tsng.pzyhrx.hma,com.google.android.hmal,bin.mt.plus,bin.mt.termex,ru.maximoff.apktool,com.chelpus.lackypatch,com.android.vending.billing.InAppBillingService.LUCK,com.xayah.databackup.foss,moe.shizuku.privileged.api,com.omarea.vtools,com.termux,github.tornaco.android.thanos,me.gm.cleaner,com.rrr333nnn333.breksu,com.resukisu.resukisu.dev,com.sukisu.nova,com.applisto.appcloner,com.vmos.pro,io.va.exposed,me.weishu.exp,com.termux.api,com.lexa.fakegps,com.incorporateapps.fakegps.fre,com.incorporateapps.fakegps_route,com.fakegps.mock,com.blogspot.newapphorizons.fakegps,com.gsmartstudio.fakegps,org.hola.gpslocation,com.evezzon.fakegps,com.rosteam.gpsemulator,com.just4funtools.fakegpslocationprofessional,com.lkr.fakelocation,com.lerist.fakelocation,com.txy.anywhere,com.theappninjas.fakegpsjoystick,com.theappninjas.gpsjoystick${CSV:+,$CSV}"
         elif [ "$AUTO_PROT" != "0" ] && { [ "$PREFIX" = "hide_dev" ] || [ "$PREFIX" = "hide_al" ]; }; then
             [ -n "$THIRD_PARTY_PROT_CSV" ] && CSV="${CSV:+$CSV,}$THIRD_PARTY_PROT_CSV"
         fi
@@ -409,13 +409,27 @@ apply_storage_isolation() {
         done
         set_stealth_list_member rom_stealth_iso_storage_apps "$PKG" 1
     else
-        local OPS="READ_EXTERNAL_STORAGE WRITE_EXTERNAL_STORAGE LEGACY_STORAGE MANAGE_EXTERNAL_STORAGE ACCESS_MEDIA_LOCATION"
+        local DP_OUT
+        DP_OUT="$(dumpsys package "$PKG" 2>/dev/null | grep -E 'PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE|android\.permission\.(READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|ACCESS_MEDIA_LOCATION|READ_MEDIA_).*granted=true')"
+        local OPS="READ_EXTERNAL_STORAGE WRITE_EXTERNAL_STORAGE ACCESS_MEDIA_LOCATION"
         if [ "${SDK_INT:-29}" -ge 33 ] 2>/dev/null; then
             OPS="$OPS READ_MEDIA_IMAGES READ_MEDIA_VIDEO READ_MEDIA_AUDIO"
         fi
         for op in $OPS; do
-            appops set "$PKG" "$op" default >/dev/null 2>&1
+            if printf '%s
+' "$DP_OUT" | grep -q "android.permission.${op}: granted=true"; then
+                appops set "$PKG" "$op" allow >/dev/null 2>&1
+            else
+                appops set "$PKG" "$op" default >/dev/null 2>&1
+            fi
         done
+        if printf '%s
+' "$DP_OUT" | grep -q "PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE"; then
+            appops set "$PKG" LEGACY_STORAGE allow >/dev/null 2>&1
+        else
+            appops set "$PKG" LEGACY_STORAGE default >/dev/null 2>&1
+        fi
+        appops set "$PKG" MANAGE_EXTERNAL_STORAGE default >/dev/null 2>&1
         set_stealth_list_member rom_stealth_iso_storage_apps "$PKG" 0
     fi
 }
@@ -2150,6 +2164,108 @@ cmd_delete_backup() {
 }
 
 
+cmd_unenroll() {
+    local PKG="$1"
+    [ -n "$PKG" ] || { echo "ERR:Usage: unenroll <pkg>"; exit 1; }
+    local PDIR="$STORE/$PKG"
+    local UID_NUM
+    UID_NUM="$(get_pkg_uid "$PKG")"
+
+    am force-stop "$PKG" >/dev/null 2>&1
+
+    # Remove only App Profiles metadata & stealth hook files (NEVER delete user app data)
+    rm -rf "$PDIR" 2>/dev/null
+    rm -f "$PUB/$PKG.conf" 2>/dev/null
+    [ -n "$UID_NUM" ] && rm -f "$PUB/uid_${UID_NUM}.conf" 2>/dev/null
+    rm -f "/data/data/$PKG/.stealth_profile.conf" \
+          "/data/data/$PKG/.stealth_sprop" \
+          "/data/data/$PKG/.stealth_otacerts.zip" 2>/dev/null
+
+    if [ -n "$UID_NUM" ] && [ "$UID_NUM" -ge 10000 ] 2>/dev/null && [ -w "$KERNEL_MAP" ]; then
+        printf '%s|\n' "$UID_NUM" > "$KERNEL_MAP" 2>/dev/null
+    fi
+
+    settings delete secure "rom_stealth_ssaid_${PKG}" >/dev/null 2>&1
+    if [ "${UNENROLL_BATCH:-0}" = "1" ]; then
+        local DP_OUT
+        DP_OUT="$(dumpsys package "$PKG" 2>/dev/null | grep -E 'PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE|android\.permission\.(READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|ACCESS_MEDIA_LOCATION|READ_MEDIA_).*granted=true')"
+        for op in READ_EXTERNAL_STORAGE WRITE_EXTERNAL_STORAGE ACCESS_MEDIA_LOCATION; do
+            if printf '%s
+' "$DP_OUT" | grep -q "android.permission.${op}: granted=true"; then
+                appops set "$PKG" "$op" allow >/dev/null 2>&1
+            else
+                appops set "$PKG" "$op" default >/dev/null 2>&1
+            fi
+        done
+        if printf '%s
+' "$DP_OUT" | grep -q "PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE"; then
+            appops set "$PKG" LEGACY_STORAGE allow >/dev/null 2>&1
+        else
+            appops set "$PKG" LEGACY_STORAGE default >/dev/null 2>&1
+        fi
+        appops set "$PKG" MANAGE_EXTERNAL_STORAGE default >/dev/null 2>&1
+        appops set "$PKG" READ_CLIPBOARD default >/dev/null 2>&1
+    else
+        apply_storage_isolation "$PKG" 0 1
+        appops set "$PKG" READ_CLIPBOARD default >/dev/null 2>&1
+        for skey in rom_stealth_iso_storage_apps rom_stealth_strict_applist_apps rom_stealth_prompt_apps rom_stealth_hide_dev_apps rom_stealth_hide_mock_apps rom_stealth_hide_applist_apps rom_stealth_hide_a11y_apps; do
+            set_stealth_list_member "$skey" "$PKG" 0
+        done
+        sync_kernel_stealth_lists
+        sync_launcher_enrolled
+    fi
+    echo "UNENROLLED:$PKG"
+}
+
+cmd_unenroll_auto() {
+    local COUNT=0 KEPT=0 d PKG PROFS PRESET REMOVED_CSV=""
+    UNENROLL_BATCH=1
+    settings put secure rom_stealth_auto_profile 0 >/dev/null 2>&1
+    # Cache UIDs once for fast batch unenroll
+    pm list packages -U 2>/dev/null | sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\)$/\1 \2/p' > "$STORE/.tmp/pkg_uids.txt"
+    SYNC_ALL_BATCH=1
+    for d in "$STORE"/*; do
+        [ -d "$d" ] || continue
+        [ -f "$d/meta.conf" ] || continue
+        PKG="${d##*/}"
+        PROFS="$(sed -n 's/^PROFILES=//p' "$d/meta.conf" | head -n 1)"
+        PRESET="$(sed -n 's/^PRESET=//p' "$d/default/profile.conf" 2>/dev/null | head -n 1)"
+        if [ "$PROFS" = "default" ] && { [ -z "$PRESET" ] || [ "$PRESET" = "stock" ]; }; then
+            cmd_unenroll "$PKG" >/dev/null 2>&1
+            REMOVED_CSV="${REMOVED_CSV:+$REMOVED_CSV,}$PKG"
+            COUNT=$((COUNT + 1))
+        else
+            KEPT=$((KEPT + 1))
+        fi
+    done
+    if [ -n "$REMOVED_CSV" ]; then
+        local skey cur newv item
+        for skey in rom_stealth_iso_storage_apps rom_stealth_strict_applist_apps rom_stealth_prompt_apps rom_stealth_hide_dev_apps rom_stealth_hide_mock_apps rom_stealth_hide_applist_apps rom_stealth_hide_a11y_apps; do
+            cur="$(settings get secure "$skey" 2>/dev/null | tr -d '\015\012')"
+            [ -z "$cur" ] || [ "$cur" = "null" ] && continue
+            newv=""
+            for item in $(printf '%s' "$cur" | tr ',' ' '); do
+                [ -n "$item" ] || continue
+                case ",$REMOVED_CSV," in
+                    *",$item,"*) continue ;;
+                esac
+                newv="${newv:+$newv,}$item"
+            done
+            if [ -n "$newv" ]; then
+                settings put secure "$skey" "$newv" >/dev/null 2>&1
+            else
+                settings delete secure "$skey" >/dev/null 2>&1
+            fi
+        done
+    fi
+    UNENROLL_BATCH=0
+    SYNC_ALL_BATCH=0
+    rm -f "$STORE/.tmp/pkg_uids.txt" 2>/dev/null
+    sync_kernel_stealth_lists
+    sync_launcher_enrolled
+    echo "UNENROLLED_AUTO:$COUNT:KEPT:$KEPT"
+}
+
 cmd_auto_enroll_all() {
     local MODE="${1:-stock}"
     local EXCL="$(settings get secure rom_stealth_auto_protect_excluded 2>/dev/null)"
@@ -2319,7 +2435,7 @@ cmd_sync_all() {
     local _w=0
     : > "$STORE/.tmp/boot_sec.txt"
     while [ "$_w" -lt 30 ]; do
-        settings list secure 2>/dev/null > "$STORE/.tmp/boot_sec.txt"
+        settings list secure 2>/dev/null | cat > "$STORE/.tmp/boot_sec.txt"
         [ -s "$STORE/.tmp/boot_sec.txt" ] && grep -q "=" "$STORE/.tmp/boot_sec.txt" 2>/dev/null && break
         _w=$((_w + 1))
         sleep 1
@@ -2380,6 +2496,9 @@ case "$1" in
     delete-backup) cmd_delete_backup "$2" ;;
     list-summary)  cmd_list_summary ;;
     sync-all)      cmd_sync_all ;;
+    sync-kernel-lists) sync_kernel_stealth_lists ;;
+    unenroll)      cmd_unenroll "$2" ;;
+    unenroll-auto) cmd_unenroll_auto ;;
     auto-enroll-all) cmd_auto_enroll_all "$2" ;;
     sync-kernel)   sync_kernel_stealth_lists; echo "SYNC_KERNEL_OK" ;;
     *)             echo "ERR:Unknown command '$1'" >&2; exit 1 ;;
