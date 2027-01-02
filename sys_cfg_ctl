@@ -409,27 +409,9 @@ apply_storage_isolation() {
         done
         set_stealth_list_member rom_stealth_iso_storage_apps "$PKG" 1
     else
-        local DP_OUT
-        DP_OUT="$(dumpsys package "$PKG" 2>/dev/null | grep -E 'PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE|android\.permission\.(READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|ACCESS_MEDIA_LOCATION|READ_MEDIA_).*granted=true')"
-        local OPS="READ_EXTERNAL_STORAGE WRITE_EXTERNAL_STORAGE ACCESS_MEDIA_LOCATION"
-        if [ "${SDK_INT:-29}" -ge 33 ] 2>/dev/null; then
-            OPS="$OPS READ_MEDIA_IMAGES READ_MEDIA_VIDEO READ_MEDIA_AUDIO"
-        fi
-        for op in $OPS; do
-            if printf '%s
-' "$DP_OUT" | grep -q "android.permission.${op}: granted=true"; then
-                appops set "$PKG" "$op" allow >/dev/null 2>&1
-            else
-                appops set "$PKG" "$op" default >/dev/null 2>&1
-            fi
-        done
-        if printf '%s
-' "$DP_OUT" | grep -q "PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE"; then
-            appops set "$PKG" LEGACY_STORAGE allow >/dev/null 2>&1
-        else
-            appops set "$PKG" LEGACY_STORAGE default >/dev/null 2>&1
-        fi
-        appops set "$PKG" MANAGE_EXTERNAL_STORAGE default >/dev/null 2>&1
+        # Use appops reset so Android 10 PermissionPolicyService restores native UID modes cleanly
+        # without leaving package-level LEGACY_STORAGE overrides that trigger vold remount loops
+        appops reset "$PKG" >/dev/null 2>&1
         set_stealth_list_member rom_stealth_iso_storage_apps "$PKG" 0
     fi
 }
@@ -2187,27 +2169,9 @@ cmd_unenroll() {
 
     settings delete secure "rom_stealth_ssaid_${PKG}" >/dev/null 2>&1
     if [ "${UNENROLL_BATCH:-0}" = "1" ]; then
-        local DP_OUT
-        DP_OUT="$(dumpsys package "$PKG" 2>/dev/null | grep -E 'PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE|android\.permission\.(READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|ACCESS_MEDIA_LOCATION|READ_MEDIA_).*granted=true')"
-        for op in READ_EXTERNAL_STORAGE WRITE_EXTERNAL_STORAGE ACCESS_MEDIA_LOCATION; do
-            if printf '%s
-' "$DP_OUT" | grep -q "android.permission.${op}: granted=true"; then
-                appops set "$PKG" "$op" allow >/dev/null 2>&1
-            else
-                appops set "$PKG" "$op" default >/dev/null 2>&1
-            fi
-        done
-        if printf '%s
-' "$DP_OUT" | grep -q "PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE"; then
-            appops set "$PKG" LEGACY_STORAGE allow >/dev/null 2>&1
-        else
-            appops set "$PKG" LEGACY_STORAGE default >/dev/null 2>&1
-        fi
-        appops set "$PKG" MANAGE_EXTERNAL_STORAGE default >/dev/null 2>&1
-        appops set "$PKG" READ_CLIPBOARD default >/dev/null 2>&1
+        appops reset "$PKG" >/dev/null 2>&1
     else
         apply_storage_isolation "$PKG" 0 1
-        appops set "$PKG" READ_CLIPBOARD default >/dev/null 2>&1
         for skey in rom_stealth_iso_storage_apps rom_stealth_strict_applist_apps rom_stealth_prompt_apps rom_stealth_hide_dev_apps rom_stealth_hide_mock_apps rom_stealth_hide_applist_apps rom_stealth_hide_a11y_apps; do
             set_stealth_list_member "$skey" "$PKG" 0
         done
